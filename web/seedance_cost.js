@@ -185,6 +185,45 @@ function h3MaxCost(v) {
   return `≈ ${fmt(rate * h3Seconds(v))}`;
 }
 
+// Kling 4.0: $/с по разрешению; HDR дороже, flash только 720p.
+// У Reference длина входных видео фронтенду неизвестна — «+» значит,
+// что с видео-референсом к оценке добавятся оплачиваемые входные секунды.
+const KLING4_RATE = { "720p": 0.157, "1080p": 0.235, "4k": 0.549 };
+const KLING4_HDR = { "1080p": 0.047, "4k": 0.078 };
+
+function kling4Cost(v, { ref = false } = {}) {
+  const flash = v.tier === "flash";
+  const res = flash ? "720p" : v.resolution;
+  let secs = Math.max(3, Math.min(flash ? 20 : 30, v.duration || 5));
+  try {
+    const shots = JSON.parse(v.multi_prompt || "");
+    if (Array.isArray(shots) && shots.length) {
+      secs = shots.reduce((s, x) => s + (parseInt(x.duration, 10) || 5), 0);
+    }
+  } catch (e) { /* не JSON — считаем по duration */ }
+  if (flash) return `≈ ${fmt(0.094 * secs)}${ref ? "+" : ""}`;
+  let per = KLING4_RATE[res] ?? 0.235;
+  if (v.hdr && KLING4_HDR[res]) per += KLING4_HDR[res];
+  return `≈ ${fmt(per * secs)}${ref ? "+" : ""}`;
+}
+
+// GPT Image 2.6: те же токенные тарифы, что у 2.5; таблица снята при
+// reasoning low — более высокий reasoning дороже («+»). GIF — кадры × цена.
+function gpt26Cost(v) {
+  const px = (v.custom_width > 0 && v.custom_height > 0)
+    ? v.custom_width * v.custom_height
+    : (GPT_PRESET_PX[v.image_size] || 1024 * 1024);
+  let best = GPT25_PRICES[0];
+  for (const row of GPT25_PRICES) {
+    if (Math.abs(row[0] - px) < Math.abs(best[0] - px)) best = row;
+  }
+  const q = v.quality === "auto" || !v.quality ? "high" : v.quality;
+  const per = best[1][q] ?? best[1].high;
+  const n = v.num_images || 1;
+  if (v.output_format === "gif") return `≈ ${fmt(per * n * (v.frame_count || 9))}+`;
+  return `≈ ${fmt(per * n)}${v.reasoning_effort && v.reasoning_effort !== "low" ? "+" : ""}`;
+}
+
 const CALCS = {
   Seedance2TextToVideo_fal: (v) => seedanceCost(v, { durMax: 15 }),
   Seedance2ImageToVideo_fal: (v) => seedanceCost(v, { durMax: 15 }),
@@ -197,6 +236,7 @@ const CALCS = {
   GPTImage2TextToImage_fal: gptCost,
   GPTImage2Edit_fal: gptCost,
   GPTImage25_fal: gpt25Cost,
+  GPTImage26_fal: gpt26Cost,
   NanoBananaEdit_fal: nanoBananaCost,
   QwenImageMax_fal: (v) => `≈ ${fmt(0.075 * (v.num_images || 1))}`,
   IdeogramImage_fal: (v) => {
@@ -213,6 +253,13 @@ const CALCS = {
       : v.image_size === "auto_2K";
     return `≈ ${fmt((big ? 0.135 : 0.0675) * (v.num_images || 1))}`;
   },
+  SeedreamV55_fal: (v) => {
+    const px = (v.custom_width > 0 && v.custom_height > 0)
+      ? v.custom_width * v.custom_height
+      : ({ auto_1K: 1024 * 1024, "auto_1.5K": 1536 * 1536, auto_2K: 2048 * 2048 }[v.image_size] ?? 1024 * 1024);
+    const per = px <= 2601123 ? 0.03 : px <= 4624220 ? 0.0525 : 0.1185;
+    return `≈ ${fmt(per * (v.num_images || 1))}`;
+  },
   Flux2LoraImage_fal: (v) => {
     const presetPx = {
       square_hd: 1024 * 1024, square: 512 * 512,
@@ -228,6 +275,17 @@ const CALCS = {
     if (v.model !== "2.6 pro") return "";  // тариф 2.1 не фиксирован
     const per = v.generate_audio ? 0.14 : 0.07;
     return `≈ ${fmt(per * parseInt(v.duration || "5", 10))}`;
+  },
+  Kling4Video_fal: (v) => kling4Cost(v),
+  Kling4Reference_fal: (v) => kling4Cost(v, { ref: true }),
+  KlingImage4_fal: (v) => {
+    const per = { "2K": 0.063, "4K": 0.094, "8K": 0.157 }[v.resolution] ?? 0.063;
+    if (v.result_type === "series") {
+      const sa = String(v.series_amount || "4").toLowerCase();
+      if (sa === "auto") return `≈ ${fmt(per * 2)}–${fmt(per * 10)}`;
+      return `≈ ${fmt(per * Math.max(2, Math.min(10, parseInt(sa, 10) || 4)))}`;
+    }
+    return `≈ ${fmt(per * (v.num_images || 1))}`;
   },
   LTX23Video_fal: (v) => {
     const wh = {
@@ -310,6 +368,7 @@ const DEFAULT_SIZE = {
   LTX23Video_fal: [480, 620],
   Seedance2ReferenceToVideo_fal: [520, 880],
   Seedance25Reference_fal: [520, 960],
+  Kling4Reference_fal: [520, 920],
 };
 
 app.registerExtension({
