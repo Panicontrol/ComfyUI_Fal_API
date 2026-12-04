@@ -18,6 +18,7 @@ API-ключ: переменная окружения FAL_KEY или файл co
 import os
 import io
 import re
+import json
 import configparser
 import tempfile
 
@@ -1486,6 +1487,132 @@ class SeedreamV5Pro:
 
 
 # ---------------------------------------------------------------------------
+# Seedream 5.5 (ByteDance)
+# ---------------------------------------------------------------------------
+
+SEEDREAM55_SIZES = ["auto_2K", "auto_1.5K", "auto_1K", "square_hd", "square",
+                    "portrait_4_3", "portrait_16_9", "landscape_4_3",
+                    "landscape_16_9"]
+_SEEDREAM55_MIN_PX, _SEEDREAM55_MAX_PX = 921600, 8294400
+_SEEDREAM55_AUTO_PX = {"auto_1K": 1024 * 1024, "auto_1.5K": 1536 * 1536,
+                       "auto_2K": 2048 * 2048}
+
+
+def _seedream55_rate(px):
+    """$ за выход: ≤2 601 123 px — $0.03, ≤4 624 220 — $0.0525, иначе $0.1185."""
+    if px <= 2601123:
+        return 0.03
+    if px <= 4624220:
+        return 0.0525
+    return 0.1185
+
+
+def _seedream55_cost(size, cw, ch, num_images, n_inputs=0):
+    """Seedream 5.5: цена по площади выхода; edit +$0.012 за вход на каждый выход."""
+    px = cw * ch if cw > 0 and ch > 0 else _SEEDREAM55_AUTO_PX.get(size, 1024 * 1024)
+    return (_seedream55_rate(px) + 0.012 * n_inputs) * num_images
+
+
+class SeedreamV55:
+    """Seedream 5.5 (ByteDance) через fal. Без картинок — text-to-image,
+    с подключёнными image_1..image_4 / extra_image_urls — edit (до 10 референсов).
+
+    Новое по сравнению с 5.0 Pro: уровень auto_1.5K, прозрачный фон
+    (background = transparent, только png) и заметно ниже цена — $0.03 за 1K/1.5K,
+    $0.0525 за 2K, $0.1185 за 4K. Альфа-канал приходит отдельным выходом alpha
+    (1 = прозрачно), как у Load Image. Seed у эндпоинта нет."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "image_size": (SEEDREAM55_SIZES, {"default": "auto_2K"}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 6}),
+                "background": (["auto", "opaque", "transparent"], {
+                    "default": "auto",
+                    "tooltip": "transparent — прозрачный фон (RGBA), "
+                               "требует output_format = png"}),
+            },
+            "optional": {
+                "image_1": ("IMAGE",),
+                "image_2": ("IMAGE",),
+                "image_3": ("IMAGE",),
+                "image_4": ("IMAGE",),
+                "custom_width": ("INT", {"default": 0, "min": 0, "max": 3840, "step": 8}),
+                "custom_height": ("INT", {"default": 0, "min": 0, "max": 3840, "step": 8}),
+                "output_format": (["png", "jpeg"], {"default": "png"}),
+                "watermark": ("BOOLEAN", {"default": False, "tooltip":
+                                            "видимый водяной знак провайдера"}),
+                "extra_image_urls": ("STRING", {"multiline": True, "default": ""}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK", "STRING")
+    RETURN_NAMES = ("images", "alpha", "image_urls")
+    FUNCTION = "generate"
+    CATEGORY = "fal/Seedream"
+
+    def generate(self, prompt, image_size, num_images, background="auto",
+                 image_1=None, image_2=None, image_3=None, image_4=None,
+                 custom_width=0, custom_height=0, output_format="png",
+                 watermark=False, extra_image_urls=""):
+        _require_deps()
+        if custom_width > 0 and custom_height > 0:
+            px = custom_width * custom_height
+            ar = custom_width / custom_height
+            if not (_SEEDREAM55_MIN_PX <= px <= _SEEDREAM55_MAX_PX):
+                raise RuntimeError(
+                    f"Размер {custom_width}x{custom_height} ({px} px) вне лимитов "
+                    f"Seedream 5.5: нужно от {_SEEDREAM55_MIN_PX} до "
+                    f"{_SEEDREAM55_MAX_PX} px (например 1024x1024…3840x2160).")
+            if not (1 / 16 <= ar <= 16):
+                raise RuntimeError(
+                    f"Отношение сторон {custom_width}:{custom_height} вне лимитов "
+                    f"Seedream 5.5: допустимо от 1:16 до 16:1.")
+
+        urls = []
+        for img in (image_1, image_2, image_3, image_4):
+            if img is not None and len(urls) < 10:
+                urls += _upload_image_input(img, 10 - len(urls))
+        urls += _resolve_media_list(extra_image_urls, 10 - len(urls))
+
+        if background == "transparent" and output_format != "png":
+            print("[fal seedream-5.5] прозрачный фон требует png — "
+                  "переключаю формат выхода на png")
+            output_format = "png"
+
+        size = ({"width": custom_width, "height": custom_height}
+                if custom_width > 0 and custom_height > 0 else image_size)
+        args = {
+            "prompt": prompt,
+            "image_size": size,
+            "num_images": num_images,
+            "output_format": output_format,
+        }
+        if background != "auto":
+            args["background"] = background
+        if watermark:
+            args["watermark"] = True
+        if urls:
+            args["image_urls"] = urls
+            endpoint = "bytedance/seedream/v5.5/edit"
+        else:
+            endpoint = "bytedance/seedream/v5.5/text-to-image"
+        cost = _seedream55_cost(image_size, custom_width, custom_height,
+                                num_images, len(urls))
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${cost:.3f} "
+              f"({num_images} шт, референсов: {len(urls)})")
+        result = _run_request(endpoint, args, est_seconds=25 * num_images)
+        img_urls = [i["url"] for i in (result or {}).get("images", [])
+                    if i.get("url")]
+        if not img_urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        images, alpha = _download_images_rgba(img_urls)
+        return images, alpha, "\n".join(img_urls)
+
+
+# ---------------------------------------------------------------------------
 # Qwen Image Max (Alibaba)
 # ---------------------------------------------------------------------------
 
@@ -1999,6 +2126,605 @@ class KlingVideo:
         if not video.get("url"):
             raise RuntimeError(f"fal не вернул видео: {result}")
         return _finish(video["url"], "kling")
+
+
+# ---------------------------------------------------------------------------
+# Kling 4.0 (Kuaishou) — видео, референсы и картинки
+# ---------------------------------------------------------------------------
+
+KLING4_RES = ["1080p", "720p", "4k"]
+KLING4_ASPECTS = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]
+KLING4_TIERS = ["standard", "flash"]
+
+# $ за секунду выхода. С видео-референсами — сниженный тариф, но оплачиваются
+# и входные секунды; flash умеет только 720p.
+_KLING4_RATE = {"720p": 0.157, "1080p": 0.235, "4k": 0.549}
+_KLING4_REF_RATE = {"720p": 0.094, "1080p": 0.141, "4k": 0.329}
+_KLING4_HDR_RATE = {"1080p": 0.047, "4k": 0.078}
+_KLING4_FLASH_RATE = 0.094
+_KLING4_FLASH_VIDEO_RATE = 0.063
+
+
+def _kling4_check_image(tensor, label="картинка"):
+    """Лимиты fal на кадр Kling 4: сторона ≥300 px, отношение сторон 0.4–2.5.
+    Проверяем до загрузки — отказ не стоит денег."""
+    try:
+        h, w = int(tensor.shape[1]), int(tensor.shape[2])
+    except Exception:
+        return
+    if w < 300 or h < 300:
+        raise RuntimeError(
+            f"Kling 4.0: {label} {w}x{h} — сторона кадра должна быть не меньше 300 px.")
+    ar = w / h
+    if not (0.4 <= ar <= 2.5):
+        raise RuntimeError(
+            f"Kling 4.0: {label} {w}x{h} — отношение сторон {ar:.2f} вне "
+            f"диапазона 0.4–2.5. Обрежь или дополни кадр.")
+
+
+def _kling4_video_check(max_dur):
+    """check-колбэк для _upload_video_input: лимиты видео-референса Kling 4."""
+    def check(label, dur, w, h, fps, size):
+        if dur is not None and not (3.0 <= dur <= max_dur + 0.05):
+            raise RuntimeError(
+                f"Kling 4.0: {label} длится {dur:.2f} с — нужно от 3 до {max_dur} с.")
+        if w and h:
+            if not (700 <= w <= 4553 and 700 <= h <= 4553):
+                raise RuntimeError(
+                    f"Kling 4.0: {label} {w}x{h} — сторона кадра должна быть "
+                    f"от 700 до 4553 px.")
+            ar = w / h
+            if not (0.4 <= ar <= 2.5):
+                raise RuntimeError(
+                    f"Kling 4.0: {label} {w}x{h} — отношение сторон {ar:.2f} "
+                    f"вне диапазона 0.4–2.5.")
+        if fps is not None and not (23.9 <= fps <= 60.05):
+            raise RuntimeError(
+                f"Kling 4.0: {label} на {fps:.3f} fps — нужно от 24 до 60 fps "
+                f"(23.976 проходит как 24). Подними частоту кадров перекодировкой.")
+        if size and size > 300 * 1024 * 1024:
+            raise RuntimeError(
+                f"Kling 4.0: {label} весит {size / 1e6:.0f} МБ — лимит 300 МБ.")
+    return check
+
+
+def _kling4_multi_prompt(text):
+    """JSON-массив сцен [{\"prompt\": ..., \"duration\": 5}, ...] -> (shots, сумма с).
+    Пустая строка — None. Длительность ролика при multi_prompt — сумма сцен."""
+    text = (text or "").strip()
+    if not text:
+        return None, 0
+    try:
+        shots = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(
+            "multi_prompt должен быть JSON-массивом сцен, например: "
+            '[{"prompt": "крупный план", "duration": 5}, '
+            '{"prompt": "общий план", "duration": 5}]'
+        ) from e
+    if not isinstance(shots, list) or not shots:
+        raise RuntimeError("multi_prompt: нужен непустой JSON-массив сцен.")
+    total = 0
+    for i, s in enumerate(shots, 1):
+        if not isinstance(s, dict) or not str(s.get("prompt", "")).strip():
+            raise RuntimeError(f"multi_prompt: сцена {i} без prompt.")
+        s["prompt"] = str(s["prompt"])[:512]
+        d = int(s.get("duration", 5))
+        if not (1 <= d <= 30):
+            raise RuntimeError(f"multi_prompt: длительность сцены {i} — {d} с, нужно 1–30.")
+        s["duration"] = d
+        total += d
+    return shots, total
+
+
+def _kling4_elements(text, flash=False):
+    """JSON-массив элементов Kling 4 -> (elements, видео-секунды, число видео).
+    Элемент — персонаж/объект: frontal_image_url, reference_image_urls (1–3),
+    video_url (3–8 с, вместо картинок), voice_id (только standard).
+    Локальные пути загружаются в fal storage."""
+    text = (text or "").strip()
+    if not text:
+        return None, 0.0, 0
+    try:
+        items = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(
+            "elements должен быть JSON-массивом, например: "
+            '[{"frontal_image_url": "https://.../hero.png", '
+            '"reference_image_urls": ["https://.../hero_side.png"]}]'
+        ) from e
+    if not isinstance(items, list) or not items:
+        raise RuntimeError("elements: нужен непустой JSON-массив.")
+    if len(items) > 7:
+        raise RuntimeError(f"Kling 4.0: элементов {len(items)} — максимум 7.")
+    out, vid_secs, n_video = [], 0.0, 0
+    for i, it in enumerate(items, 1):
+        if not isinstance(it, dict):
+            raise RuntimeError(f"elements: элемент {i} должен быть объектом.")
+        el = {}
+        frontal = str(it.get("frontal_image_url") or "").strip()
+        if frontal:
+            el["frontal_image_url"] = _resolve_media_list(frontal, 1)[0]
+        refs = it.get("reference_image_urls") or []
+        if isinstance(refs, str):
+            refs = _split_media_refs(refs)
+        if len(refs) > 3:
+            raise RuntimeError(f"elements: у элемента {i} {len(refs)} доп. видов — максимум 3.")
+        if refs:
+            el["reference_image_urls"] = [
+                _resolve_media_list(str(r), 1)[0] for r in refs]
+        video = str(it.get("video_url") or "").strip()
+        if video:
+            if video.lower().startswith(("http://", "https://")):
+                el["video_url"] = video
+            else:
+                url, dur, _, _, _ = _upload_video_input_ex(
+                    video, label=f"элемент {i}", min_duration=3.0)
+                el["video_url"] = url
+                if dur:
+                    vid_secs += dur
+            n_video += 1
+        voice = str(it.get("voice_id") or "").strip()
+        if voice:
+            if flash:
+                raise RuntimeError(
+                    f"Kling 4.0 Flash не принимает голоса: убери voice_id "
+                    f"у элемента {i} или выбери tier = standard.")
+            el["voice_id"] = voice
+        if not el:
+            raise RuntimeError(f"elements: элемент {i} пуст — нужен frontal_image_url или video_url.")
+        out.append(el)
+    if n_video > 3:
+        raise RuntimeError(f"Kling 4.0: видео-элементов {n_video} — максимум 3.")
+    return out, vid_secs, n_video
+
+
+def _kling4_cost(resolution, secs, hdr=False, flash=False, has_video=False,
+                 input_secs=0.0, editing=False):
+    """Оценка цены Kling 4. Без видео — тариф × выход; с видео — сниженный
+    тариф на оплачиваемые секунды (standard: вход+выход, минимум 2×выход;
+    flash: выход + max(вход, выход))."""
+    if flash:
+        if has_video:
+            billed = secs + max(input_secs, secs)
+            return _KLING4_FLASH_VIDEO_RATE * billed
+        return _KLING4_FLASH_RATE * secs
+    if has_video:
+        billed = max(input_secs + secs, 2 * secs)
+        per = _KLING4_REF_RATE.get(resolution, 0.141)
+    else:
+        billed = secs
+        per = _KLING4_RATE.get(resolution, 0.235)
+    if hdr and resolution in _KLING4_HDR_RATE:
+        per += _KLING4_HDR_RATE[resolution]
+    return per * billed
+
+
+class Kling4Video:
+    """Kling 4.0 через fal. Без картинки — text-to-video, с image —
+    image-to-video (+end_image и до 8 промежуточных ключевых кадров).
+
+    standard: 3–30 с, 720p/1080p/4K, 10-битный HDR (1080p и 4K, дороже).
+    flash: быстрый уровень, только 720p и 3–20 с, без end-кадра и HDR.
+
+    multi_prompt — JSON-массив сцен [{"prompt": ..., "duration": 5}, ...]:
+    многосценный ролик, длительность — сумма сцен (виджет duration не действует).
+    В промпте сцены ссылаются на кадры как @Image1…"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "tier": (KLING4_TIERS, {"default": "standard", "tooltip":
+                                          "flash — быстрее и дешевле, только 720p, 3–20 с"}),
+                "duration": ("INT", {"default": 5, "min": 3, "max": 30}),
+                "resolution": (KLING4_RES, {"default": "1080p"}),
+                "aspect_ratio": (KLING4_ASPECTS, {"default": "16:9"}),
+            },
+            "optional": {
+                "image": ("IMAGE", {"tooltip": "первый кадр (image-to-video)"}),
+                "end_image": ("IMAGE", {"tooltip": "последний кадр, только standard"}),
+                "middle_images": ("IMAGE", {"tooltip":
+                                              "батч до 8 ключевых кадров между первым и последним, только standard"}),
+                "hdr": ("BOOLEAN", {"default": False, "tooltip":
+                                      "10-битный HDR, только standard 1080p/4K: +$0.047/с (1080p) или +$0.078/с (4K)"}),
+                "multi_prompt": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                              'JSON-массив сцен: [{"prompt": "...", "duration": 5}, ...]'}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES
+    RETURN_NAMES = RETURN_NAMES
+    FUNCTION = "generate"
+    CATEGORY = "fal/Kling"
+
+    def generate(self, prompt, tier="standard", duration=5, resolution="1080p",
+                 aspect_ratio="16:9", image=None, end_image=None,
+                 middle_images=None, hdr=False, multi_prompt=""):
+        _require_deps()
+        flash = tier == "flash"
+        shots, shot_secs = _kling4_multi_prompt(multi_prompt)
+        if flash:
+            if resolution != "720p":
+                print(f"[fal kling-4.0] flash умеет только 720p — понижаю с {resolution}")
+                resolution = "720p"
+            if duration > 20:
+                print(f"[fal kling-4.0] flash: длительность {duration} с зажата до 20 с")
+                duration = 20
+            if end_image is not None or middle_images is not None:
+                raise RuntimeError(
+                    "Kling 4.0 Flash не принимает end-кадр и ключевые кадры — "
+                    "отключи end_image/middle_images или выбери tier = standard.")
+            if hdr:
+                print("[fal kling-4.0] flash без HDR — выключаю")
+                hdr = False
+        if hdr and resolution == "720p":
+            print("[fal kling-4.0] HDR только на 1080p и 4K — выключаю")
+            hdr = False
+
+        args = {"resolution": resolution}
+        if shots:
+            args["multi_prompt"] = shots
+            secs = shot_secs
+            print(f"[fal kling-4.0] multi_prompt: {len(shots)} сцен, сумма {secs} с")
+        else:
+            if not (prompt or "").strip() and image is None:
+                raise RuntimeError("Kling 4.0: нужен prompt или multi_prompt.")
+            secs = int(duration)
+            args["duration"] = secs
+        if prompt.strip():
+            args["prompt"] = prompt
+        if hdr:
+            args["hdr"] = True
+
+        if image is not None:
+            _kling4_check_image(image, "первый кадр")
+            args["start_image_url"] = _upload_image_input(image, 1)[0]
+            if end_image is not None:
+                _kling4_check_image(end_image, "последний кадр")
+                args["end_image_url"] = _upload_image_input(end_image, 1)[0]
+            if middle_images is not None:
+                mids = _upload_image_input(middle_images, 8)
+                args["middle_image_urls"] = mids
+                print(f"[fal kling-4.0] ключевых кадров между первым и последним: {len(mids)}")
+            kind = "image-to-video"
+        else:
+            args["aspect_ratio"] = aspect_ratio
+            kind = "text-to-video"
+        endpoint = f"kling/v4/{'flash/' if flash else ''}{kind}"
+
+        cost = _kling4_cost(resolution, secs, hdr=hdr, flash=flash)
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${cost:.2f} "
+              f"({secs} с, {resolution}{' HDR' if hdr else ''})")
+        result = _run_request(endpoint, args, est_seconds=secs * 30 + 60)
+        video = (result or {}).get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        return _finish(video["url"], "kling4")
+
+
+class Kling4Reference:
+    """Kling 4.0 Reference-to-Video — до 10 картинок и 5 видео-референсов,
+    плюс до 7 элементов (персонаж/объект с видами или видео, у standard —
+    с голосом). В промпте ссылки @Image1, @Video1, @Element1, @Voice1.
+
+    task = editing (только flash) — правка ролика из source_video по промпту;
+    исходник называется @Video1, доп. видео — @Video2… Ролик 3–20 с,
+    кадр 700–4553 px. keep_audio сохраняет звук исходника вместо генерации.
+
+    Видео-референсы: standard 3–30 с каждый и ≤30 с суммарно (с видео элементов),
+    flash 3–20 с и ≤20 с. Проверяются до загрузки: кадр 700–4553 px,
+    отношение сторон 0.4–2.5, 24–60 fps, ≤300 МБ.
+
+    С видео-референсами тариф ниже, но оплачиваются и входные секунды."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                        "ссылки на референсы: @Image1, @Video1, @Element1, @Voice1"}),
+                "tier": (KLING4_TIERS, {"default": "standard"}),
+                "task": (["reference", "editing"], {"default": "reference", "tooltip":
+                                                      "editing — правка исходного ролика, только flash"}),
+                "duration": ("INT", {"default": 5, "min": 0, "max": 30, "tooltip":
+                                       "0 — для editing взять длительность исходника"}),
+                "resolution": (KLING4_RES, {"default": "1080p"}),
+                "aspect_ratio": (["auto"] + KLING4_ASPECTS, {"default": "16:9"}),
+            },
+            "optional": {
+                "image_1": ("IMAGE",), "image_2": ("IMAGE",),
+                "image_3": ("IMAGE",), "image_4": ("IMAGE",),
+                "image_urls": ("STRING", {"default": "", "tooltip":
+                                            "ссылки или пути, через запятую"}),
+                "video_1": ("VIDEO",), "video_2": ("VIDEO",),
+                "video_refs": ("STRING", {"default": "", "tooltip":
+                                            "ссылки или пути, через запятую"}),
+                "source_video": ("VIDEO", {"tooltip":
+                                             "исходник для task = editing (только flash)"}),
+                "start_image": ("IMAGE", {"tooltip": "первый кадр; входит в лимит картинок"}),
+                "end_image": ("IMAGE", {"tooltip": "последний кадр, только standard"}),
+                "elements": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                          'JSON: [{"frontal_image_url": "...", "reference_image_urls": [...], "video_url": "...", "voice_id": "..."}]'}),
+                "voice_ids": ("STRING", {"default": "", "tooltip":
+                                           "id голосов через запятую (до 3, только standard); создать: fal-ai/kling-video/create-voice"}),
+                "keep_audio": ("BOOLEAN", {"default": False, "tooltip":
+                                             "сохранить звук первого видео вместо генерации; несовместимо с голосами"}),
+                "hdr": ("BOOLEAN", {"default": False}),
+                "multi_prompt": ("STRING", {"multiline": True, "default": ""}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES
+    RETURN_NAMES = RETURN_NAMES
+    FUNCTION = "generate"
+    CATEGORY = "fal/Kling"
+
+    def generate(self, prompt, tier="standard", task="reference", duration=5,
+                 resolution="1080p", aspect_ratio="16:9",
+                 image_1=None, image_2=None, image_3=None, image_4=None,
+                 image_urls="", video_1=None, video_2=None, video_refs="",
+                 source_video=None, start_image=None, end_image=None,
+                 elements="", voice_ids="", keep_audio=False, hdr=False,
+                 multi_prompt=""):
+        _require_deps()
+        flash = tier == "flash"
+        editing = task == "editing"
+        if editing and not flash:
+            raise RuntimeError(
+                "task = editing есть только у Kling 4.0 Flash — выбери tier = flash.")
+        if flash:
+            if resolution != "720p":
+                print(f"[fal kling-4.0] flash умеет только 720p — понижаю с {resolution}")
+                resolution = "720p"
+            if end_image is not None:
+                raise RuntimeError(
+                    "Kling 4.0 Flash не принимает end-кадр — отключи end_image "
+                    "или выбери tier = standard.")
+            if hdr:
+                print("[fal kling-4.0] flash без HDR — выключаю")
+                hdr = False
+        if hdr and resolution == "720p":
+            print("[fal kling-4.0] HDR только на 1080p и 4K — выключаю")
+            hdr = False
+
+        max_dur = 20 if flash else 30
+        check = _kling4_video_check(max_dur)
+        els, el_secs, n_el_video = _kling4_elements(elements, flash=flash)
+
+        voices = [v.strip() for v in (voice_ids or "").split(",") if v.strip()]
+        if voices:
+            if flash:
+                raise RuntimeError("Kling 4.0 Flash не принимает voice_ids — убери их или выбери standard.")
+            if len(voices) > 3:
+                raise RuntimeError(f"Kling 4.0: голосов {len(voices)} — максимум 3 (включая голоса элементов).")
+            if keep_audio:
+                raise RuntimeError("keep_audio несовместимо с voice_ids — оставь что-то одно.")
+
+        # картинки: сокеты + строки, start/end входят в лимит 10
+        img_urls = []
+        for img in (image_1, image_2, image_3, image_4):
+            if img is not None and len(img_urls) < 10:
+                urls = _upload_image_input(img, 10 - len(img_urls))
+                img_urls += urls
+        img_urls += _resolve_media_list(image_urls, 10 - len(img_urls))
+        start_url = end_url = None
+        if start_image is not None:
+            _kling4_check_image(start_image, "первый кадр")
+            start_url = _upload_image_input(start_image, 1)[0]
+        if end_image is not None:
+            _kling4_check_image(end_image, "последний кадр")
+            end_url = _upload_image_input(end_image, 1)[0]
+        n_img_total = len(img_urls) + bool(start_url) + bool(end_url)
+        if n_img_total > 10:
+            raise RuntimeError(f"Kling 4.0: картинок {n_img_total} (с first/last) — максимум 10.")
+        # видео
+        vid_urls, vid_secs = [], el_secs
+        src_url, src_dur = None, None
+        if editing:
+            src = source_video if source_video is not None else video_1
+            if src is None:
+                raise RuntimeError(
+                    "task = editing: подключи исходный ролик в source_video (или video_1).")
+            src_url, src_dur, _, _, _ = _upload_video_input_ex(
+                src, label="исходник", min_duration=3.0, check=check)
+            if src_dur:
+                vid_secs += src_dur
+            extra_sources = ((video_1, video_2) if source_video is not None
+                             else (video_2,))
+        else:
+            extra_sources = (video_1, video_2)
+        for i, v in enumerate(extra_sources, 1):
+            if v is None or len(vid_urls) >= (4 if editing else 5):
+                continue
+            url, dur, _, _, _ = _upload_video_input_ex(
+                v, label=f"видео {i}", min_duration=3.0, check=check)
+            vid_urls.append(url)
+            if dur:
+                vid_secs += dur
+        vid_urls += _resolve_media_list(video_refs, (4 if editing else 5) - len(vid_urls))
+        if vid_secs > max_dur + 0.05:
+            raise RuntimeError(
+                f"Kling 4.0: видео суммарно {vid_secs:.1f} с — лимит {max_dur} с "
+                f"(включая видео элементов).")
+
+        shots, shot_secs = _kling4_multi_prompt(multi_prompt)
+        if shots:
+            secs = shot_secs
+        elif duration > 0:
+            secs = min(int(duration), max_dur)
+            if secs < 3:
+                secs = 3
+        else:
+            secs = int(src_dur) if src_dur else 5
+        if secs > max_dur and not shots:
+            print(f"[fal kling-4.0] длительность {secs} с зажата до {max_dur} с")
+            secs = max_dur
+
+        args = {"prompt": prompt, "resolution": resolution}
+        if shots:
+            args["multi_prompt"] = shots
+        elif editing and duration <= 0:
+            pass  # длительность возьмётся из исходника
+        else:
+            args["duration"] = secs
+        if img_urls:
+            args["image_urls"] = img_urls
+        if start_url:
+            args["start_image_url"] = start_url
+        if end_url:
+            args["end_image_url"] = end_url
+        if els:
+            args["elements"] = els
+        if voices:
+            args["voice_ids"] = voices
+        if keep_audio:
+            if not (vid_urls or src_url or n_el_video):
+                raise RuntimeError("keep_audio: нужно хотя бы одно видео на входе.")
+            args["keep_audio"] = True
+        if hdr:
+            args["hdr"] = True
+
+        if editing:
+            args["video_url"] = src_url
+            if vid_urls:
+                args["video_urls"] = vid_urls
+            endpoint = "kling/v4/flash/video-to-video"
+            has_video = True
+            input_secs = src_dur or 0.0
+        else:
+            if not (img_urls or vid_urls or els or start_url):
+                raise RuntimeError(
+                    "Kling 4.0 Reference: нужен хотя бы один референс — "
+                    "картинка, видео или элемент. Для генерации без референсов "
+                    "используй ноду Kling 4.0 Video.")
+            args["aspect_ratio"] = aspect_ratio
+            if vid_urls:
+                args["video_urls"] = vid_urls
+            endpoint = f"kling/v4/{'flash/' if flash else ''}reference-to-video"
+            has_video = bool(vid_urls or n_el_video)
+            input_secs = vid_secs
+
+        cost = _kling4_cost(resolution, secs, hdr=hdr, flash=flash,
+                            has_video=has_video, input_secs=input_secs)
+        tail = (f", вход {input_secs:.1f} с" if has_video and input_secs else "")
+        print(f"[fal {endpoint}] референсы: {n_img_total} картинок / "
+              f"{len(vid_urls) + bool(src_url)} видео / {len(els or [])} элементов")
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${cost:.2f} "
+              f"({secs} с, {resolution}{' HDR' if hdr else ''}{tail})")
+        result = _run_request(endpoint, args, est_seconds=secs * 30 + 90)
+        video = (result or {}).get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        return _finish(video["url"], "kling4_ref")
+
+
+KLING_IMAGE4_ASPECTS = ["auto", "16:9", "9:16", "1:1", "4:3", "3:4",
+                        "3:2", "2:3", "21:9"]
+_KLING_IMAGE4_PRICE = {"2K": 0.063, "4K": 0.094, "8K": 0.157}
+
+
+class KlingImage4:
+    """Kling Image 4.0 через fal — фотореализм, чёткая типографика (до 2000
+    символов текста в кадре), нативные 2K/4K/8K. Без картинок — text-to-image,
+    с image_1..image_4 / image_urls — image-to-image (до 10 референсов,
+    ссылки в промпте @Image1, @Element1).
+
+    result_type = series — связная серия из одного промпта (слайды, комикс,
+    раскадровка): series_amount 2–10 или auto. Оплата за каждую возвращённую
+    картинку; референсы и элементы +$0.003 за штуку на запрос."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "resolution": (["2K", "4K", "8K"], {"default": "2K"}),
+                "aspect_ratio": (KLING_IMAGE4_ASPECTS, {"default": "auto"}),
+                "result_type": (["single", "series"], {"default": "single", "tooltip":
+                                                         "series — связная серия картинок из одного промпта"}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 9, "tooltip":
+                                         "только для result_type = single"}),
+                "series_amount": ("STRING", {"default": "4", "tooltip":
+                                               "2–10 или auto; только для series"}),
+            },
+            "optional": {
+                "image_1": ("IMAGE",), "image_2": ("IMAGE",),
+                "image_3": ("IMAGE",), "image_4": ("IMAGE",),
+                "image_urls": ("STRING", {"multiline": True, "default": ""}),
+                "elements": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                          'JSON: [{"frontal_image_url": "...", "reference_image_urls": [...]}]; картинок и элементов вместе ≤10'}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "image_urls")
+    FUNCTION = "generate"
+    CATEGORY = "fal/Kling"
+
+    def generate(self, prompt, resolution="2K", aspect_ratio="auto",
+                 result_type="single", num_images=1, series_amount="4",
+                 image_1=None, image_2=None, image_3=None, image_4=None,
+                 image_urls="", elements=""):
+        _require_deps()
+        if not (prompt or "").strip():
+            raise RuntimeError("Kling Image 4.0: нужен prompt.")
+        urls = []
+        for img in (image_1, image_2, image_3, image_4):
+            if img is not None and len(urls) < 10:
+                urls += _upload_image_input(img, 10 - len(urls))
+        urls += _resolve_media_list(image_urls, 10 - len(urls))
+        els, _, _ = _kling4_elements(elements, flash=True)  # у картинок голосов нет
+        if els and len(urls) + len(els) > 10:
+            raise RuntimeError(
+                f"Kling Image 4.0: картинок {len(urls)} + элементов {len(els)} "
+                f"— вместе максимум 10.")
+
+        args = {
+            "prompt": prompt[:50000],
+            "resolution": resolution,
+            "aspect_ratio": aspect_ratio,
+            "result_type": result_type,
+        }
+        if result_type == "series":
+            sa = (series_amount or "4").strip().lower()
+            if sa == "auto":
+                args["series_amount"] = "auto"
+                n_out = None
+            else:
+                try:
+                    n = int(sa)
+                except ValueError:
+                    raise RuntimeError(
+                        f"series_amount: «{series_amount}» — нужно число 2–10 или auto.")
+                n = max(2, min(10, n))
+                args["series_amount"] = n
+                n_out = n
+        else:
+            n_out = int(num_images)
+            args["num_images"] = n_out
+        if urls:
+            args["image_urls"] = urls
+            endpoint = "kling/v4/image-to-image"
+        else:
+            endpoint = "kling/v4/text-to-image"
+        if els:
+            args["elements"] = els
+
+        per = _KLING_IMAGE4_PRICE.get(resolution, 0.063)
+        ref_fee = 0.003 * (len(urls) + len(els or []))
+        if n_out is None:
+            cost = f"~${per * 2 + ref_fee:.3f}–${per * 10 + ref_fee:.3f} (auto, 2–10 шт)"
+        else:
+            cost = f"~${per * n_out + ref_fee:.3f} ({n_out} шт)"
+        print(f"[fal {endpoint}] ориентировочная стоимость: {cost}, {resolution}")
+        result = _run_request(endpoint, args, est_seconds=30 * (n_out or 4))
+        img_urls = [i["url"] for i in (result or {}).get("images", [])
+                    if i.get("url")]
+        if not img_urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        return _download_images_as_tensor(img_urls), "\n".join(img_urls)
 
 
 # ---------------------------------------------------------------------------
@@ -5477,6 +6203,266 @@ class GPTImage25:
 
 
 # ---------------------------------------------------------------------------
+# GPT Image 2.6 — Flare и Sunburst: reasoning, разметка, GIF и SVG
+# ---------------------------------------------------------------------------
+
+_GPT26_FORMATS = ["png", "webp", "jpeg", "gif", "svg"]
+_GPT26_REASONING = ["high", "medium", "low"]
+_GPT26_SVG_MODELS = ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+                     "gpt-5.6-terra", "gpt-5.5", "gpt-5.4"]
+
+
+def _gpt26_cost_text(args):
+    """Токенные тарифы 2.6 совпадают с 2.5 (текст $5/$10 за 1M, картинки $8/$30);
+    таблица цен по размерам — та же, что у _GPT25_PRICES, снята при reasoning low.
+    Более высокий reasoning тратит больше токенов и стоит дороже."""
+    size = args.get("image_size", "auto")
+    if isinstance(size, dict):
+        px = size.get("width", 1024) * size.get("height", 1024)
+    else:
+        px = _GPT_PRESET_PX.get(size, 1024 * 1024)
+    prices = min(_GPT25_PRICES, key=lambda row: abs(row[0] - px))[1]
+    quality = args.get("quality", "high")
+    if quality == "auto":
+        quality = "high"
+    per = prices.get(quality, prices["high"])
+    n = args.get("num_images", 1)
+    if args.get("output_format") == "gif":
+        frames = args.get("frame_count", 9)
+        return (f"~${per * n * frames:.3f} (gif: {frames} кадров × {n}, "
+                f"оценка грубая — кадры делят пиксельный бюджет)")
+    effort = args.get("reasoning_effort", "high")
+    tail = "" if effort == "low" else f", reasoning {effort} — дороже"
+    return f"~${per * n:.3f} ({n} шт, {quality}{tail})"
+
+
+def _gpt26_markup_url(markup, markup_alpha, first_image):
+    """Разметка для правки: IMAGE с рисунками (круги, стрелки, пометки) +
+    MASK-альфа (1 = прозрачно, конвенция ComfyUI). Собирает RGBA PNG:
+    прозрачный фон, видны только пометки. Размер должен совпадать с первой
+    картинкой — fal сверяет."""
+    pils = _tensor_batch_to_pil(markup)
+    if not pils:
+        raise RuntimeError("markup: пустой IMAGE-вход.")
+    img = pils[0].convert("RGB")
+    if markup_alpha is not None:
+        arr = markup_alpha.cpu().numpy() if hasattr(markup_alpha, "cpu") \
+            else np.asarray(markup_alpha)
+        if arr.ndim == 3:
+            arr = arr[0]
+        alpha = ((1.0 - np.clip(arr, 0, 1)) * 255).astype(np.uint8)
+        a_img = Image.fromarray(alpha, mode="L")
+        if a_img.size != img.size:
+            a_img = a_img.resize(img.size, Image.LANCZOS)
+        img.putalpha(a_img)
+    else:
+        print("[fal gpt-image-2.6] markup без markup_alpha: фон останется "
+              "непрозрачным — подключи маску, где 1 = прозрачная область")
+        img = img.convert("RGBA")
+    if first_image is not None:
+        try:
+            fh, fw = int(first_image.shape[1]), int(first_image.shape[2])
+            if img.size != (fw, fh):
+                raise RuntimeError(
+                    f"markup {img.size[0]}x{img.size[1]} не совпадает с первой "
+                    f"картинкой {fw}x{fh} — fal требует одинаковый размер.")
+        except AttributeError:
+            pass
+    return _upload_pil(img)
+
+
+def _download_gpt26_results(urls, output_format):
+    """Результаты GPT Image 2.6 -> (IMAGE, MASK-альфа). GIF раскладывается на
+    кадры батча; SVG растеризуется через cairosvg (если стоит), иначе ссылка
+    попадает в текст ошибки, чтобы забрать файл вручную."""
+    import torch
+    if output_format == "svg":
+        try:
+            import cairosvg
+        except ImportError:
+            raise RuntimeError(
+                "SVG сгенерирован, но для растеризации нужен cairosvg "
+                "(pip install cairosvg). Файлы доступны по ссылкам:\n  "
+                + "\n  ".join(urls))
+        pils = []
+        for u in urls:
+            png = cairosvg.svg2png(bytestring=_download_bytes(u))
+            pils.append(Image.open(io.BytesIO(png)).convert("RGBA"))
+    elif output_format == "gif":
+        pils = []
+        for u in urls:
+            im = Image.open(io.BytesIO(_download_bytes(u)))
+            for i in range(getattr(im, "n_frames", 1)):
+                im.seek(i)
+                pils.append(im.convert("RGBA"))
+        print(f"[fal gpt-image-2.6] gif разложен на {len(pils)} кадров")
+    else:
+        return _download_images_rgba(urls)
+    if not pils:
+        raise RuntimeError(f"fal вернул пустой результат: {urls}")
+    base = pils[0].size
+    rgbs, alphas = [], []
+    for p in pils:
+        if p.size != base:
+            p = p.resize(base, Image.LANCZOS)
+        arr = np.asarray(p).astype(np.float32) / 255.0
+        rgbs.append(arr[..., :3])
+        alphas.append(1.0 - arr[..., 3])
+    return (torch.from_numpy(np.stack(rgbs)),
+            torch.from_numpy(np.stack(alphas)))
+
+
+class GPTImage26:
+    """GPT Image 2.6 — flare (быстрее, для потока) и sunburst (точнее держит
+    контекст при правках, для финала). Тарифы одинаковые, как у 2.5.
+
+    Без картинок — text-to-image, с картинками (до 16) — edit; маска задаёт
+    область правки (белое = менять).
+
+    Новое по сравнению с 2.5:
+    • reasoning_effort — сколько модель планирует до рендера (low дешевле,
+      high помогает плотному тексту и сложным раскладкам, но медленнее);
+    • markup — правка по нарисованным пометкам: прозрачный PNG с кругами/
+      стрелками поверх первой картинки (IMAGE markup + MASK markup_alpha,
+      1 = прозрачно). Несовместимо с mask;
+    • output_format = gif — анимация (frame_count кадров, frame_duration_ms);
+      кадры приходят батчем IMAGE;
+    • output_format = svg — вектор (только text-to-image, num_images = 1,
+      svg_model выбирает конвертер; для растеризации нужен cairosvg)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "model": (_GPT25_MODELS, {"default": _GPT25_MODELS[0]}),
+                "image_size": (GPT_IMAGE_SIZES, {"default": "landscape_4_3"}),
+                "quality": (_GPT25_QUALITY, {"default": "high"}),
+                "reasoning_effort": (_GPT26_REASONING, {
+                    "default": "high",
+                    "tooltip": "сколько модель планирует до рендера; "
+                               "low дешевле и быстрее, high — для плотного "
+                               "текста и сложных раскладок"}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 10}),
+            },
+            "optional": {
+                "image_1": ("IMAGE",),
+                "image_2": ("IMAGE",),
+                "image_3": ("IMAGE",),
+                "image_4": ("IMAGE",),
+                "mask": ("MASK", {"tooltip": "белое = область, которую менять"}),
+                "markup": ("IMAGE", {"tooltip":
+                                       "рисованные пометки (круги, стрелки) для правки первой картинки; несовместимо с mask"}),
+                "markup_alpha": ("MASK", {"tooltip":
+                                            "альфа разметки: 1 = прозрачно (как у Load Image)"}),
+                "custom_width": ("INT", {"default": 0, "min": 0,
+                                         "max": _GPT25_MAX_EDGE, "step": 16}),
+                "custom_height": ("INT", {"default": 0, "min": 0,
+                                          "max": _GPT25_MAX_EDGE, "step": 16}),
+                "extra_image_urls": ("STRING", {"default": "", "tooltip":
+                                                "ссылки или пути, через запятую"}),
+                "background": (_GPT25_BACKGROUND, {
+                    "default": "auto",
+                    "tooltip": "transparent — прозрачный фон, только png и webp"}),
+                "output_format": (_GPT26_FORMATS, {"default": "png"}),
+                "output_compression": ("INT", {
+                    "default": 0, "min": 0, "max": 100,
+                    "tooltip": "0 — не задавать. Только для jpeg и webp"}),
+                "frame_count": ("INT", {"default": 9, "min": 2, "max": 16,
+                                        "tooltip": "только gif: число кадров"}),
+                "frame_duration_ms": ("INT", {
+                    "default": 200, "min": 20, "max": 2000, "step": 10,
+                    "tooltip": "только gif: мс на кадр, округляется до 10"}),
+                "svg_model": (_GPT26_SVG_MODELS, {
+                    "default": "gpt-6-astra",
+                    "tooltip": "только svg: модель-конвертер в вектор; "
+                               "крупнее — точнее формы"}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK", "STRING")
+    RETURN_NAMES = ("images", "alpha", "image_urls")
+    FUNCTION = "generate"
+    CATEGORY = "fal/GPT Image"
+
+    def generate(self, prompt, model=_GPT25_MODELS[0],
+                 image_size="landscape_4_3", quality="high",
+                 reasoning_effort="high", num_images=1,
+                 image_1=None, image_2=None, image_3=None, image_4=None,
+                 mask=None, markup=None, markup_alpha=None,
+                 custom_width=0, custom_height=0, extra_image_urls="",
+                 background="auto", output_format="png", output_compression=0,
+                 frame_count=9, frame_duration_ms=200, svg_model="gpt-6-astra"):
+        _require_deps()
+        urls = []
+        for img in (image_1, image_2, image_3, image_4):
+            if img is not None:
+                urls += _upload_image_input(img, _GPT25_MAX_IMAGES - len(urls))
+        urls += _resolve_media_list(extra_image_urls, _GPT25_MAX_IMAGES - len(urls))
+
+        if mask is not None and markup is not None:
+            raise RuntimeError(
+                "mask и markup несовместимы — оставь что-то одно: маска задаёт "
+                "область правки, разметка — рисованные пометки.")
+        if output_format == "svg":
+            if urls:
+                raise RuntimeError(
+                    "SVG у GPT Image 2.6 — только text-to-image: отключи "
+                    "картинки-референсы или выбери другой формат.")
+            if num_images != 1:
+                print("[fal gpt-image-2.6] svg: num_images должен быть 1 — исправляю")
+                num_images = 1
+        if background == "transparent" and output_format not in ("png", "webp"):
+            print(f"[fal gpt-image-2.6] {output_format} не умеет прозрачность — "
+                  "переключаю формат выхода на png")
+            output_format = "png"
+
+        args = {
+            "prompt": prompt,
+            "image_size": _gpt25_image_size(image_size, custom_width, custom_height),
+            "quality": quality,
+            "reasoning_effort": reasoning_effort,
+            "num_images": num_images,
+            "output_format": output_format,
+        }
+        if background != "auto":
+            args["background"] = background
+        if output_compression > 0 and output_format in ("jpeg", "webp"):
+            args["output_compression"] = int(output_compression)
+        if output_format == "gif":
+            args["frame_count"] = int(frame_count)
+            args["frame_duration_ms"] = int(frame_duration_ms)
+        if output_format == "svg":
+            args["svg_model"] = svg_model
+
+        tier = _gpt25_tier(model)
+        if urls:
+            args["image_urls"] = urls
+            if mask is not None:
+                args["mask_url"] = _mask_to_url(mask)
+            if markup is not None:
+                args["markup_image_url"] = _gpt26_markup_url(
+                    markup, markup_alpha, image_1)
+            endpoint = f"openai/gpt-image-2.6/{tier}/edit"
+        else:
+            if mask is not None or markup is not None:
+                raise RuntimeError(
+                    "Маска/разметка подключена, но нет ни одной картинки: "
+                    "подключи изображение в image_1.")
+            endpoint = f"openai/gpt-image-2.6/{tier}/text-to-image"
+
+        print(f"[fal {endpoint}] ориентировочная стоимость: {_gpt26_cost_text(args)}")
+        est = 45 * num_images * (frame_count if output_format == "gif" else 1)
+        result = _run_request(endpoint, args, est_seconds=est)
+        img_urls = [i["url"] for i in (result or {}).get("images", [])
+                    if i.get("url")]
+        if not img_urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        images, alpha = _download_gpt26_results(img_urls, output_format)
+        return images, alpha, "\n".join(img_urls)
+
+
+# ---------------------------------------------------------------------------
 # Апскейл и реставрация на FLUX: Flux Vision Upscaler и LucidFlux
 # ---------------------------------------------------------------------------
 
@@ -6713,6 +7699,7 @@ NODE_CLASS_MAPPINGS = {
     "GPTImage2TextToImage_fal": GPTImage2TextToImage,
     "GPTImage2Edit_fal": GPTImage2Edit,
     "GPTImage25_fal": GPTImage25,
+    "GPTImage26_fal": GPTImage26,
     "TopazVideoUpscale_fal": TopazVideoUpscale,
     "FluxVisionUpscale_fal": FluxVisionUpscale,
     "LucidFluxRestore_fal": LucidFluxRestore,
@@ -6726,6 +7713,9 @@ NODE_CLASS_MAPPINGS = {
     "TopazSDRtoHDR_fal": TopazSDRtoHDR,
     "SaveVideoPNGSequence_fal": SaveVideoPNGSequence,
     "KlingVideo_fal": KlingVideo,
+    "Kling4Video_fal": Kling4Video,
+    "Kling4Reference_fal": Kling4Reference,
+    "KlingImage4_fal": KlingImage4,
     "SAM2Image_fal": SAM2Image,
     "SAM2Video_fal": SAM2Video,
     "EVFSAM_fal": EVFSAM,
@@ -6734,6 +7724,7 @@ NODE_CLASS_MAPPINGS = {
     "Flux3KleinEdit_fal": Flux3KleinEdit,
     "QwenImageMax_fal": QwenImageMax,
     "SeedreamV5Pro_fal": SeedreamV5Pro,
+    "SeedreamV55_fal": SeedreamV55,
     "IdeogramImage_fal": IdeogramImage,
     "FluxLoraImage_fal": FluxLoraImage,
     "Flux2LoraImage_fal": Flux2LoraImage,
@@ -6770,6 +7761,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "GPTImage2TextToImage_fal": "GPT Image 2 (fal)",
     "GPTImage2Edit_fal": "GPT Image 2 Edit (fal)",
     "GPTImage25_fal": "GPT Image 2.5 Flare / Sunburst (fal)",
+    "GPTImage26_fal": "GPT Image 2.6 Flare / Sunburst (fal)",
     "TopazVideoUpscale_fal": "Topaz Video Upscale (fal, старый эндпоинт)",
     "FluxVisionUpscale_fal": "FLUX Vision Upscaler (fal)",
     "LucidFluxRestore_fal": "LucidFlux Restore / Upscale (fal)",
@@ -6783,6 +7775,9 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "TopazSDRtoHDR_fal": "Topaz SDR to HDR / Hyperion 2.5 (fal)",
     "SaveVideoPNGSequence_fal": "Save Video as PNG Sequence (16-bit)",
     "KlingVideo_fal": "Kling Video (fal)",
+    "Kling4Video_fal": "Kling 4.0 Video (fal)",
+    "Kling4Reference_fal": "Kling 4.0 Reference-to-Video (fal)",
+    "KlingImage4_fal": "Kling Image 4.0 (fal)",
     "SAM2Image_fal": "SAM 2 Image Segment (fal)",
     "SAM2Video_fal": "SAM 2 Video Segment (fal)",
     "EVFSAM_fal": "EVF-SAM Text Segment (fal)",
@@ -6791,6 +7786,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "Flux3KleinEdit_fal": "FLUX.3 Klein Edit (fal)",
     "QwenImageMax_fal": "Qwen Image Max (fal)",
     "SeedreamV5Pro_fal": "Seedream 5.0 Pro (fal)",
+    "SeedreamV55_fal": "Seedream 5.5 (fal)",
     "IdeogramImage_fal": "Ideogram V4 / V3 Edit (fal)",
     "FluxLoraImage_fal": "FLUX.1 LoRA (fal)",
     "Flux2LoraImage_fal": "FLUX.2 LoRA (fal)",
