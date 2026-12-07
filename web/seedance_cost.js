@@ -260,6 +260,50 @@ const CALCS = {
     const per = px <= 2601123 ? 0.03 : px <= 4624220 ? 0.0525 : 0.1185;
     return `≈ ${fmt(per * (v.num_images || 1))}`;
   },
+  Flux31Image_fal: (v) => {
+    const table = v.tier === "fast"
+      ? { "1k": 0.015, "2k": 0.04, "4k": 0.11 }
+      : { "1k": 0.03, "2k": 0.06, "4k": 0.28 };
+    return `≈ ${fmt(table[v.resolution] ?? 0.03)}`;
+  },
+  QwenImage3_fal: (v) => {
+    const px = (v.custom_width > 0 && v.custom_height > 0)
+      ? v.custom_width * v.custom_height
+      : (GPT_PRESET_PX[v.image_size] || 1024 * 1024);
+    const per = px > 1536 * 1536 ? 0.075 : 0.04;
+    return `≈ ${fmt(per * (v.num_images || 1))}`;
+  },
+  Ideogram46_fal: (v) => {
+    // edit определяется по edit_precision=high; обычный edit виджетам не виден
+    const big = v.custom_width > 0 && v.custom_height > 0
+      && v.custom_width * v.custom_height > 4194304;
+    const q = v.quality || "medium";
+    let per;
+    if (v.edit_precision === "high") per = big ? 0.60 : 0.22;
+    else if (q === "high") per = big ? 0.20 : 0.10;
+    else if (q === "medium") per = big ? 0.12 : 0.06;
+    else if (q === "low") per = big ? 0.06 : 0.03;
+    else per = 0.008;
+    return `≈ ${fmt(per * (v.num_images || 1))}`;
+  },
+  MAIImage27_fal: (v) => {
+    let px = (v.custom_width > 0 && v.custom_height > 0)
+      ? v.custom_width * v.custom_height
+      : (GPT_PRESET_PX[v.image_size] || 1024 * 1024);
+    if (!(v.custom_width > 0 && v.custom_height > 0) && v.resolution === "2K") px *= 4;
+    const rate = v.tier === "flash" ? 10 : 34;
+    return `≈ ${fmt((px / 1024) * rate / 1e6)}`;
+  },
+  MinimaxH3Image_fal: (v) => {
+    const px = (v.custom_width > 0 && v.custom_height > 0)
+      ? v.custom_width * v.custom_height
+      : (v.image_size === "auto" ? 2048 * 2048 : (PRESET_PX[v.image_size] || 1024 * 1024));
+    const hs = v.tier === "highspeed";
+    const per = px <= 1500000 ? (hs ? 0.0353 : 0.0218)
+      : px <= 4500000 ? (hs ? 0.0362 : 0.0233)
+      : (hs ? 0.136 : 0.0688);
+    return `≈ ${fmt(per * (v.num_images || 1))}`;
+  },
   Flux2LoraImage_fal: (v) => {
     const presetPx = {
       square_hd: 1024 * 1024, square: 512 * 512,
