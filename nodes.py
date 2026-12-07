@@ -1403,6 +1403,172 @@ class IdeogramImage:
 
 
 # ---------------------------------------------------------------------------
+# Ideogram 4.6 — t2i и edit с референсами
+# ---------------------------------------------------------------------------
+
+_IDEO46_QUALITY = ["medium", "high", "low", "very_low"]
+# $ за картинку: ≤2K (до 4 194 304 px) и >2K; у edit уровень high дороже
+_IDEO46_PRICE = {"very_low": (0.008, None), "low": (0.03, 0.06),
+                 "medium": (0.06, 0.12), "high": (0.10, 0.20)}
+_IDEO46_EDIT_HIGH = (0.22, 0.60)
+
+
+def _ideogram46_mask_url(mask):
+    """MASK ComfyUI (1 = зона правки) -> ч/б PNG для Ideogram 4.6:
+    у него наоборот — чёрное = править, белое = сохранить."""
+    arr = mask.cpu().numpy() if hasattr(mask, "cpu") else np.asarray(mask)
+    if arr.ndim == 3:
+        arr = arr[0]
+    g = ((1.0 - np.clip(arr, 0, 1)) * 255).astype(np.uint8)
+    rgb = np.stack([g, g, g], axis=-1)
+    return _upload_pil(Image.fromarray(rgb, mode="RGB"))
+
+
+def _ideogram46_cost(quality, big, editing, num_images):
+    if editing and quality == "high":
+        per = _IDEO46_EDIT_HIGH[1 if big else 0]
+    else:
+        pair = _IDEO46_PRICE.get(quality, (0.06, 0.12))
+        per = (pair[1] if big and pair[1] else pair[0])
+    return per * num_images
+
+
+class Ideogram46:
+    """Ideogram 4.6 через fal — сильная типографика. Без картинки —
+    text-to-image; с image — edit: источник + до 4 референсов
+    (reference_1..4 / reference_urls, с маской — до 3).
+
+    Маска: белое в ComfyUI = зона правки (нода сама инвертирует под fal).
+    edit_precision = high — точечная правка с восстановлением нетронутых
+    пикселей (дороже: $0.22 за ≤2K, $0.60 за >2K); context_window = auto
+    выбирает область правки сам. Прозрачный фон и свои размеры — только
+    regular без маски. very_low ограничен 2K."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "quality": (_IDEO46_QUALITY, {"default": "medium"}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 8}),
+                "image_size": (["auto", "square_hd", "square", "portrait_4_3",
+                                "portrait_16_9", "landscape_4_3", "landscape_16_9"],
+                               {"default": "auto", "tooltip":
+                                  "auto: ~2K в t2i, геометрия источника в edit"}),
+            },
+            "optional": {
+                "image": ("IMAGE", {"tooltip": "источник для edit"}),
+                "mask": ("MASK", {"tooltip": "белое = зона правки (инвертируется под fal)"}),
+                "reference_1": ("IMAGE",), "reference_2": ("IMAGE",),
+                "reference_3": ("IMAGE",), "reference_4": ("IMAGE",),
+                "reference_urls": ("STRING", {"multiline": True, "default": ""}),
+                "edit_precision": (["regular", "high"], {"default": "regular"}),
+                "context_window": (["none", "auto"], {
+                    "default": "none",
+                    "tooltip": "только high: auto — модель сама выбирает область правки"}),
+                "background": (["auto", "transparent", "opaque"], {
+                    "default": "auto",
+                    "tooltip": "transparent — только regular без маски"}),
+                "custom_width": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 32}),
+                "custom_height": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 32}),
+                "enable_prompt_expansion": ("BOOLEAN", {"default": True}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK", "STRING")
+    RETURN_NAMES = ("images", "alpha", "image_urls")
+    FUNCTION = "generate"
+    CATEGORY = "fal/Ideogram"
+
+    def generate(self, prompt, quality="medium", num_images=1, image_size="auto",
+                 image=None, mask=None, reference_1=None, reference_2=None,
+                 reference_3=None, reference_4=None, reference_urls="",
+                 edit_precision="regular", context_window="none",
+                 background="auto", custom_width=0, custom_height=0,
+                 enable_prompt_expansion=True, seed=-1):
+        _require_deps()
+        custom = custom_width > 0 and custom_height > 0
+        px = custom_width * custom_height if custom else 1024 * 1024
+        if quality == "very_low" and custom and px > 2048 * 2048:
+            raise RuntimeError(
+                "Ideogram 4.6: very_low ограничен 2K — уменьши размер или "
+                "подними quality.")
+        args = {
+            "prompt": prompt,
+            "quality": quality,
+            "num_images": num_images,
+            "enable_prompt_expansion": bool(enable_prompt_expansion),
+        }
+        _seed_arg(args, seed)
+
+        if image is None:
+            if mask is not None or any(r is not None for r in
+                                       (reference_1, reference_2, reference_3, reference_4)) \
+                    or reference_urls.strip():
+                raise RuntimeError(
+                    "Маска/референсы подключены, но нет источника — подключи image.")
+            args["image_size"] = ({"width": custom_width, "height": custom_height}
+                                  if custom else image_size)
+            if background != "auto":
+                args["background"] = background
+            endpoint = "ideogram/v4.6"
+            editing = False
+        else:
+            editing = True
+            refs = []
+            for r in (reference_1, reference_2, reference_3, reference_4):
+                if r is not None and len(refs) < 4:
+                    refs += _upload_image_input(r, 4 - len(refs))
+            refs += _resolve_media_list(reference_urls, 4 - len(refs))
+            max_refs = 3 if mask is not None else 4
+            if len(refs) > max_refs:
+                raise RuntimeError(
+                    f"Ideogram 4.6 edit: референсов {len(refs)} — максимум "
+                    f"{max_refs}" + (" с маской" if mask is not None else "") + ".")
+            args["image_url"] = _upload_image_input(image, 1)[0]
+            if refs:
+                args["reference_image_urls"] = refs
+            if mask is not None:
+                args["mask_url"] = _ideogram46_mask_url(mask)
+            if edit_precision == "high":
+                args["edit_precision"] = "high"
+                if context_window != "none":
+                    args["context_window"] = context_window
+                if background != "auto":
+                    raise RuntimeError(
+                        "background у Ideogram 4.6 работает только с regular — "
+                        "выключи его или смени edit_precision.")
+            elif context_window != "none":
+                print("[fal ideogram-4.6] context_window только для high — игнорирую")
+            # свои размеры и пресеты — только regular без маски
+            if mask is None and edit_precision == "regular":
+                if custom:
+                    args["image_size"] = {"width": custom_width, "height": custom_height}
+                elif image_size != "auto":
+                    args["image_size"] = image_size
+                if background != "auto":
+                    args["background"] = background
+            elif custom or image_size != "auto":
+                print("[fal ideogram-4.6] с маской/high размер берётся из "
+                      "источника — image_size игнорирую")
+            endpoint = "ideogram/v4.6/edit"
+
+        big = custom and px > 4194304
+        cost = _ideogram46_cost(quality, big, editing, num_images)
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${cost:.3f} "
+              f"({num_images} шт, {quality}{' >2K' if big else ''})")
+        result = _run_request(endpoint, args, est_seconds=20 * num_images) or {}
+        img_urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not img_urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        if result.get("seed") is not None:
+            print(f"[fal {endpoint}] seed: {result['seed']}")
+        images, alpha = _download_images_rgba(img_urls)
+        return images, alpha, "\n".join(img_urls)
+
+
+# ---------------------------------------------------------------------------
 # Seedream 5.0 Pro (ByteDance)
 # ---------------------------------------------------------------------------
 
@@ -1689,6 +1855,98 @@ class QwenImageMax:
                     if i.get("url")]
         if not img_urls:
             raise RuntimeError(f"fal не вернул изображения: {result}")
+        return _download_images_as_tensor(img_urls), "\n".join(img_urls)
+
+
+# ---------------------------------------------------------------------------
+# Qwen Image 3 (Alibaba)
+# ---------------------------------------------------------------------------
+
+_QWEN3_PRICE_1K, _QWEN3_PRICE_2K = 0.04, 0.075
+
+
+class QwenImage3:
+    """Qwen Image 3 (Alibaba) через fal. Без картинок — text-to-image,
+    с image_1..image_3 / extra_image_urls — edit (1–3 референса, порядок
+    важен: ссылайся в промпте как image 1, image 2, image 3).
+    Промпт до 5000 символов, китайский и английский. Цена: $0.04 за 1K,
+    $0.075 за 2K. image_size = auto — размер выбирает модель."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "image_size": (["auto"] + QWEN_SIZES, {"default": "square_hd"}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 6}),
+                "enable_prompt_expansion": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "LLM-дораскрытие промпта на стороне Qwen"}),
+            },
+            "optional": {
+                "image_1": ("IMAGE",),
+                "image_2": ("IMAGE",),
+                "image_3": ("IMAGE",),
+                "extra_image_urls": ("STRING", {"multiline": True, "default": ""}),
+                "negative_prompt": ("STRING", {"multiline": True, "default": ""}),
+                "custom_width": ("INT", {"default": 0, "min": 0, "max": 2048, "step": 32}),
+                "custom_height": ("INT", {"default": 0, "min": 0, "max": 2048, "step": 32}),
+                "output_format": (["png", "jpeg", "webp"], {"default": "png"}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "image_urls")
+    FUNCTION = "generate"
+    CATEGORY = "fal/Qwen"
+
+    def generate(self, prompt, image_size="square_hd", num_images=1,
+                 enable_prompt_expansion=True, image_1=None, image_2=None,
+                 image_3=None, extra_image_urls="", negative_prompt="",
+                 custom_width=0, custom_height=0, output_format="png", seed=-1):
+        _require_deps()
+        urls = []
+        for img in (image_1, image_2, image_3):
+            if img is not None and len(urls) < 3:
+                urls += _upload_image_input(img, 3 - len(urls))
+        urls += _resolve_media_list(extra_image_urls, 3 - len(urls))
+
+        if custom_width > 0 and custom_height > 0:
+            px = custom_width * custom_height
+            if not (512 * 512 <= px <= 2048 * 2048):
+                raise RuntimeError(
+                    f"Qwen Image 3: размер {custom_width}x{custom_height} — сумма "
+                    f"пикселей должна быть от 512x512 до 2048x2048.")
+            size = {"width": custom_width, "height": custom_height}
+        else:
+            size = image_size
+            px = _PRESET_PX.get(image_size, 1024 * 1024)
+        args = {
+            "prompt": prompt[:5000],
+            "num_images": num_images,
+            "enable_prompt_expansion": bool(enable_prompt_expansion),
+            "output_format": output_format,
+        }
+        if size != "auto":
+            args["image_size"] = size
+        if negative_prompt.strip():
+            args["negative_prompt"] = negative_prompt[:500]
+        _seed_arg(args, seed)
+        if urls:
+            args["image_urls"] = urls
+            endpoint = "alibaba/qwen-image-3/edit"
+        else:
+            endpoint = "alibaba/qwen-image-3/text-to-image"
+        per = _QWEN3_PRICE_2K if px > 1536 * 1536 else _QWEN3_PRICE_1K
+        print(f"[fal {endpoint}] ориентировочная стоимость: "
+              f"~${per * num_images:.3f} ({num_images} шт, референсов: {len(urls)})")
+        result = _run_request(endpoint, args, est_seconds=30 * num_images) or {}
+        img_urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not img_urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        if result.get("seed") is not None:
+            print(f"[fal {endpoint}] seed: {result['seed']}")
         return _download_images_as_tensor(img_urls), "\n".join(img_urls)
 
 
@@ -2042,6 +2300,112 @@ class Flux3KleinEdit:
             print(f"[fal {endpoint}] seed: {result['seed']}")
         return (_download_images_as_tensor(img_urls), "\n".join(img_urls),
                 result.get("prompt") or "")
+
+
+# ---------------------------------------------------------------------------
+# FLUX 3.1 Image / Fast (Black Forest Labs)
+# ---------------------------------------------------------------------------
+
+FLUX31_ASPECTS = ["auto", "21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4",
+                  "1:1", "4:5", "3:4", "5:7", "2:3", "9:16", "1:2"]
+_FLUX31_PRICE = {"standard": {"1k": 0.03, "2k": 0.06, "4k": 0.28},
+                 "fast": {"1k": 0.015, "2k": 0.04, "4k": 0.11}}
+
+
+class Flux31Image:
+    """FLUX 3.1 Image (Black Forest Labs) через fal. Без картинок —
+    text-to-image, с image_1..image_4 / extra_image_urls — edit-image
+    (до 10 референсов, каждый ≥256 px по стороне). Промпт — полное описание
+    итоговой картинки; на референсы ссылайся по порядку: image 1, image 2…
+
+    resolution: 1k / 2k / 4k; цена зависит только от него. tier = fast —
+    быстрый уровень вдвое дешевле, для потока. bounding_boxes — раскладка
+    объектов (JSON): в t2i — нарисовать в боксе, в edit — keep/move/resize/
+    remove объектов с референсов (source_box + target_box)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "tier": (["standard", "fast"], {"default": "standard", "tooltip":
+                                                 "fast — быстрее и дешевле, для потока"}),
+                "resolution": (["1k", "2k", "4k"], {"default": "1k"}),
+                "aspect_ratio": (FLUX31_ASPECTS, {
+                    "default": "auto",
+                    "tooltip": "auto при edit берётся из первого референса"}),
+            },
+            "optional": {
+                "image_1": ("IMAGE",),
+                "image_2": ("IMAGE",),
+                "image_3": ("IMAGE",),
+                "image_4": ("IMAGE",),
+                "extra_image_urls": ("STRING", {"multiline": True, "default": ""}),
+                "bounding_boxes": ("STRING", {
+                    "multiline": True, "default": "",
+                    "tooltip": "JSON-список: description, box {x_min,y_min,"
+                               "x_max,y_max} в долях 0–1; для edit — "
+                               "source_image_index, source_box, target_box"}),
+                "enable_prompt_expansion": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "дораскрытие промпта с сохранением ролей референсов"}),
+                "output_format": (["png", "jpeg"], {"default": "png"}),
+                "safety_tolerance": ("INT", {"default": 2, "min": 0, "max": 4}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "image_urls")
+    FUNCTION = "generate"
+    CATEGORY = "fal/FLUX"
+
+    def generate(self, prompt, tier="standard", resolution="1k",
+                 aspect_ratio="auto", image_1=None, image_2=None,
+                 image_3=None, image_4=None, extra_image_urls="",
+                 bounding_boxes="", enable_prompt_expansion=False,
+                 output_format="png", safety_tolerance=2):
+        _require_deps()
+        if not prompt.strip():
+            raise RuntimeError("FLUX 3.1: нужен prompt — описание итоговой картинки.")
+        urls = []
+        for img in (image_1, image_2, image_3, image_4):
+            if img is None:
+                continue
+            h, w = int(img.shape[1]), int(img.shape[2])
+            if w < 256 or h < 256:
+                raise RuntimeError(
+                    f"FLUX 3.1: референс {w}x{h} — сторона должна быть не меньше 256 px.")
+            urls += _upload_image_input(img, 10 - len(urls))
+        urls += _resolve_media_list(extra_image_urls, 10 - len(urls))
+
+        args = {
+            "prompt": prompt,
+            "resolution": resolution,
+            "aspect_ratio": aspect_ratio,
+            "output_format": output_format,
+            "enable_prompt_expansion": bool(enable_prompt_expansion),
+            "safety_tolerance": int(safety_tolerance),
+        }
+        if bounding_boxes.strip():
+            try:
+                boxes = json.loads(bounding_boxes)
+            except ValueError as e:
+                raise RuntimeError(f"bounding_boxes — не JSON: {e}") from e
+            args["bounding_boxes"] = boxes if isinstance(boxes, list) else [boxes]
+        if urls:
+            args["image_urls"] = urls
+            kind = "edit-image"
+        else:
+            kind = "text-to-image"
+        endpoint = f"blackforestlabs/flux-3.1/{'fast/' if tier == 'fast' else ''}{kind}"
+        per = _FLUX31_PRICE.get(tier, _FLUX31_PRICE["standard"]).get(resolution, 0.03)
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${per:.3f} "
+              f"({resolution}, референсов: {len(urls)})")
+        result = _run_request(endpoint, args, est_seconds=30) or {}
+        img_urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not img_urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        return _download_images_as_tensor(img_urls), "\n".join(img_urls)
 
 
 # ---------------------------------------------------------------------------
@@ -6463,6 +6827,257 @@ class GPTImage26:
 
 
 # ---------------------------------------------------------------------------
+# MAI-Image-2.7 (Microsoft) и MiniMax H3 Image — картинки с референсами
+# ---------------------------------------------------------------------------
+
+MAI_SIZES = ["square_hd", "portrait_4_3", "landscape_4_3", "portrait_3_2",
+             "landscape_3_2", "portrait_16_9", "landscape_16_9"]
+_MAI_PRESET_PX = dict(_PRESET_PX, portrait_3_2=832 * 1248, landscape_3_2=1248 * 832)
+
+
+def _mai27_cost(tier, resolution, image_size, cw, ch, n_refs):
+    """MAI 2.7 считается по токенам: ~px/1024 токенов на картинку.
+    standard: $34/1M выход, flash: $10/1M; входные картинки ~$8/1M × 1024."""
+    if cw > 0 and ch > 0:
+        px = cw * ch
+    else:
+        px = _MAI_PRESET_PX.get(image_size, 1024 * 1024)
+        if resolution == "2K":
+            px *= 4
+    out_rate = 10.0 if tier == "flash" else 34.0
+    cost = px / 1024 * out_rate / 1e6
+    if n_refs:
+        cost += n_refs * 1024 * 8.0 / 1e6
+    return cost
+
+
+class MAIImage27:
+    """MAI-Image-2.7 (Microsoft) через fal. Без картинок — text-to-image,
+    с image_1..image_4 / extra_image_urls — edit (до 5 референсов).
+    tier = flash — быстрый уровень примерно втрое дешевле.
+
+    resolution: 1K (~1 МП) или 2K (стороны ×2); свой размер — от 768 px
+    по стороне и не больше 4 194 304 px. Прозрачный фон (background =
+    transparent) требует png или webp; альфа приходит выходом alpha."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "tier": (["standard", "flash"], {"default": "standard"}),
+                "resolution": (["1K", "2K"], {"default": "1K"}),
+                "image_size": (MAI_SIZES, {"default": "square_hd"}),
+                "background": (["opaque", "transparent"], {"default": "opaque"}),
+            },
+            "optional": {
+                "image_1": ("IMAGE",),
+                "image_2": ("IMAGE",),
+                "image_3": ("IMAGE",),
+                "image_4": ("IMAGE",),
+                "extra_image_urls": ("STRING", {"multiline": True, "default": ""}),
+                "custom_width": ("INT", {"default": 0, "min": 0, "max": 2048, "step": 16}),
+                "custom_height": ("INT", {"default": 0, "min": 0, "max": 2048, "step": 16}),
+                "output_format": (["png", "webp", "jpeg"], {"default": "png"}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK", "STRING")
+    RETURN_NAMES = ("images", "alpha", "image_urls")
+    FUNCTION = "generate"
+    CATEGORY = "fal/MAI"
+
+    def generate(self, prompt, tier="standard", resolution="1K",
+                 image_size="square_hd", background="opaque",
+                 image_1=None, image_2=None, image_3=None, image_4=None,
+                 extra_image_urls="", custom_width=0, custom_height=0,
+                 output_format="png"):
+        _require_deps()
+        custom = custom_width > 0 and custom_height > 0
+        if custom:
+            if custom_width < 768 or custom_height < 768:
+                raise RuntimeError(
+                    f"MAI-Image-2.7: сторона {min(custom_width, custom_height)} px — "
+                    f"минимум 768 px.")
+            if custom_width * custom_height > 4194304:
+                raise RuntimeError(
+                    "MAI-Image-2.7: сумма пикселей больше 4 194 304 (2048x2048).")
+        urls = []
+        for img in (image_1, image_2, image_3, image_4):
+            if img is not None and len(urls) < 5:
+                urls += _upload_image_input(img, 5 - len(urls))
+        urls += _resolve_media_list(extra_image_urls, 5 - len(urls))
+
+        if background == "transparent" and output_format == "jpeg":
+            print("[fal mai-image-2.7] jpeg не умеет прозрачность — "
+                  "переключаю формат выхода на png")
+            output_format = "png"
+        args = {
+            "prompt": prompt,
+            "resolution": resolution,
+            "background": background,
+            "output_format": output_format,
+        }
+        if custom:
+            args["image_size"] = {"width": custom_width, "height": custom_height}
+        elif urls or image_size != "square_hd":
+            args["image_size"] = image_size
+        # без картинок и с дефолтным пресетом размер пускай выберет модель
+        if urls:
+            args["image_urls"] = urls
+            kind = "edit"
+        else:
+            kind = "text-to-image"
+        endpoint = f"microsoft/mai-image-2.7/{'flash/' if tier == 'flash' else ''}{kind}"
+        cost = _mai27_cost(tier, resolution, image_size, custom_width,
+                           custom_height, len(urls))
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${cost:.4f} "
+              f"({resolution}, референсов: {len(urls)})")
+        result = _run_request(endpoint, args, est_seconds=30) or {}
+        img_urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not img_urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        images, alpha = _download_images_rgba(img_urls)
+        return images, alpha, "\n".join(img_urls)
+
+
+# $ за картинку по площади выхода: примеры MiniMax (1K / 2K / 4K).
+# highspeed: выход вдвое дороже, входные картинки тоже ×2.
+_H3IMG_PRICE = {"standard": [(1500000, 0.0218), (4500000, 0.0233),
+                             (float("inf"), 0.0688)],
+                "highspeed": [(1500000, 0.0353), (4500000, 0.0362),
+                              (float("inf"), 0.136)]}
+_H3IMG_REF_FEE = {"standard": 0.0043, "highspeed": 0.0086}
+
+
+def _h3img_cost(tier, px, n_refs, num_images, n_loras):
+    per = next(p for lim, p in _H3IMG_PRICE[tier] if px <= lim)
+    cost = (per + _H3IMG_REF_FEE[tier] * n_refs) * num_images
+    return cost
+
+
+class MinimaxH3Image:
+    """MiniMax H3 Image через fal. Без картинок — text-to-image, с
+    image_1..image_4 / extra_image_urls — edit (до 16 референсов, стороны
+    128–8192 px; в промпте ссылайся как Image 1, Image 2…).
+
+    tier = highspeed — быстрый уровень (выход вдвое дороже, без LoRA).
+    standard принимает до 4 LoRA (надбавка к цене). Размер: auto или
+    пресет; свой — площадь 655 360–20 000 000 px, стороны 468–7745,
+    отношение сторон от 1:3 до 3:1. После запуска нода печатает реальные
+    токены и точную стоимость из usage."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        opt = {
+            "image_1": ("IMAGE",), "image_2": ("IMAGE",),
+            "image_3": ("IMAGE",), "image_4": ("IMAGE",),
+            "extra_image_urls": ("STRING", {"multiline": True, "default": ""}),
+            "custom_width": ("INT", {"default": 0, "min": 0, "max": 7745, "step": 8}),
+            "custom_height": ("INT", {"default": 0, "min": 0, "max": 7745, "step": 8}),
+            "output_format": (["png", "jpeg", "webp"], {"default": "png"}),
+        }
+        opt.update(_lora_slot_inputs(4))
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "tier": (["standard", "highspeed"], {"default": "standard"}),
+                "image_size": (["auto"] + IMG_SIZES, {"default": "auto"}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 10}),
+                "enable_prompt_expansion": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "LLM переписывает промпт в подробное описание; "
+                               "при сбое expansion запрос падает, а не генерирует как есть"}),
+            },
+            "optional": opt,
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
+    RETURN_NAMES = ("images", "image_urls", "actual_prompt")
+    FUNCTION = "generate"
+    CATEGORY = "fal/MiniMax"
+
+    def generate(self, prompt, tier="standard", image_size="auto", num_images=1,
+                 enable_prompt_expansion=True, image_1=None, image_2=None,
+                 image_3=None, image_4=None, extra_image_urls="",
+                 custom_width=0, custom_height=0, output_format="png", **kw):
+        _require_deps()
+        custom = custom_width > 0 and custom_height > 0
+        if custom:
+            px = custom_width * custom_height
+            ar = custom_width / custom_height
+            if not (655360 <= px <= 20000000):
+                raise RuntimeError(
+                    f"H3 Image: {custom_width}x{custom_height} ({px} px) — площадь "
+                    f"должна быть от 655 360 до 20 000 000 px.")
+            if not (468 <= custom_width <= 7745 and 468 <= custom_height <= 7745):
+                raise RuntimeError("H3 Image: сторона кадра должна быть 468–7745 px.")
+            if not (1 / 3 <= ar <= 3):
+                raise RuntimeError("H3 Image: отношение сторон от 1:3 до 3:1.")
+        else:
+            px = 2048 * 2048 if image_size == "auto" \
+                else _PRESET_PX.get(image_size, 1024 * 1024)
+
+        urls = []
+        for img in (image_1, image_2, image_3, image_4):
+            if img is None:
+                continue
+            h, w = int(img.shape[1]), int(img.shape[2])
+            if not (128 <= w <= 8192 and 128 <= h <= 8192):
+                raise RuntimeError(
+                    f"H3 Image: референс {w}x{h} — сторона должна быть 128–8192 px.")
+            urls += _upload_image_input(img, 16 - len(urls))
+        urls += _resolve_media_list(extra_image_urls, 16 - len(urls))
+
+        loras = _build_loras(kw, 4)
+        if loras and tier == "highspeed":
+            raise RuntimeError(
+                "H3 Image highspeed не принимает LoRA — выбери tier = standard "
+                "или отключи LoRA-слоты.")
+
+        args = {
+            "prompt": prompt,
+            "num_images": num_images,
+            "enable_prompt_expansion": bool(enable_prompt_expansion),
+            "output_format": output_format,
+        }
+        if custom:
+            args["image_size"] = {"width": custom_width, "height": custom_height}
+        elif image_size != "auto":
+            args["image_size"] = image_size
+        if loras:
+            args["loras"] = loras
+        if urls:
+            args["image_urls"] = urls
+            kind = "edit"
+        else:
+            kind = "text-to-image"
+        endpoint = f"minimax/h3-image/{'highspeed/' if tier == 'highspeed' else ''}{kind}"
+        cost = _h3img_cost(tier, px, len(urls), num_images, len(loras))
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${cost:.3f} "
+              f"({num_images} шт, референсов: {len(urls)}"
+              + (f", LoRA: {len(loras)} + надбавка" if loras else "") + ")")
+        result = _run_request(endpoint, args, est_seconds=25 * num_images) or {}
+        img_urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not img_urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        usage = result.get("usage") or {}
+        if usage:
+            tin = usage.get("input_tokens") or 0
+            tout = usage.get("output_tokens") or 0
+            det = usage.get("input_tokens_details") or {}
+            img_in = det.get("image_tokens") or 0
+            txt_in = max(0, tin - img_in)
+            in_img_rate = 3.0 if tier == "highspeed" else 1.5
+            out_rate = 7.6 if tier == "highspeed" else 3.8
+            real = (txt_in * 2.3 + img_in * in_img_rate + tout * out_rate) / 1e6
+            print(f"[fal {endpoint}] факт: вход {tin} токенов, выход {tout} "
+                  f"≈ ${real:.4f}")
+        return (_download_images_as_tensor(img_urls), "\n".join(img_urls),
+                result.get("actual_prompt") or "")
+
+
+# ---------------------------------------------------------------------------
 # Апскейл и реставрация на FLUX: Flux Vision Upscaler и LucidFlux
 # ---------------------------------------------------------------------------
 
@@ -7722,10 +8337,15 @@ NODE_CLASS_MAPPINGS = {
     "NanoBananaEdit_fal": NanoBananaEdit,
     "Fibo2Edit_fal": Fibo2Edit,
     "Flux3KleinEdit_fal": Flux3KleinEdit,
+    "Flux31Image_fal": Flux31Image,
     "QwenImageMax_fal": QwenImageMax,
+    "QwenImage3_fal": QwenImage3,
     "SeedreamV5Pro_fal": SeedreamV5Pro,
     "SeedreamV55_fal": SeedreamV55,
     "IdeogramImage_fal": IdeogramImage,
+    "Ideogram46_fal": Ideogram46,
+    "MAIImage27_fal": MAIImage27,
+    "MinimaxH3Image_fal": MinimaxH3Image,
     "FluxLoraImage_fal": FluxLoraImage,
     "Flux2LoraImage_fal": Flux2LoraImage,
     "FluxLoraTrainer_fal": FluxLoraTrainer,
@@ -7784,10 +8404,15 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "NanoBananaEdit_fal": "Nano Banana 2 / 2.1 / Pro Edit (fal)",
     "Fibo2Edit_fal": "Bria Fibo 2.0 Edit (fal)",
     "Flux3KleinEdit_fal": "FLUX.3 Klein Edit (fal)",
+    "Flux31Image_fal": "FLUX 3.1 Image / Fast (fal)",
     "QwenImageMax_fal": "Qwen Image Max (fal)",
+    "QwenImage3_fal": "Qwen Image 3 (fal)",
     "SeedreamV5Pro_fal": "Seedream 5.0 Pro (fal)",
     "SeedreamV55_fal": "Seedream 5.5 (fal)",
     "IdeogramImage_fal": "Ideogram V4 / V3 Edit (fal)",
+    "Ideogram46_fal": "Ideogram 4.6 (fal)",
+    "MAIImage27_fal": "MAI-Image-2.7 / Flash (fal)",
+    "MinimaxH3Image_fal": "MiniMax H3 Image (fal)",
     "FluxLoraImage_fal": "FLUX.1 LoRA (fal)",
     "Flux2LoraImage_fal": "FLUX.2 LoRA (fal)",
     "FluxLoraTrainer_fal": "FLUX LoRA Trainer (fal)",
