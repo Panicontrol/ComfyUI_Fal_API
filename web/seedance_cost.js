@@ -180,7 +180,7 @@ function h3Seconds(v) {
 }
 
 function h3MaxCost(v) {
-  const tier = String(v.model || "").includes("Turbo") ? "turbo" : "max";
+  const tier = /turbo/i.test(String(v.model || "")) ? "turbo" : "max";
   const rate = H3MAX_RATE[tier][v.resolution] ?? H3MAX_RATE[tier]["768P"];
   return `≈ ${fmt(rate * h3Seconds(v))}`;
 }
@@ -238,7 +238,14 @@ const CALCS = {
   GPTImage25_fal: gpt25Cost,
   GPTImage26_fal: gpt26Cost,
   NanoBananaEdit_fal: nanoBananaCost,
-  QwenImageMax_fal: (v) => `≈ ${fmt(0.075 * (v.num_images || 1))}`,
+  QwenImageMax_fal: (v) => {
+    // редирект на qwen-image-3: те же тарифы
+    const px = (v.custom_width > 0 && v.custom_height > 0)
+      ? v.custom_width * v.custom_height
+      : (GPT_PRESET_PX[v.image_size] || 1024 * 1024);
+    const per = px > 1536 * 1536 ? 0.075 : 0.04;
+    return `≈ ${fmt(per * (v.num_images || 1))}`;
+  },
   IdeogramImage_fal: (v) => {
     const rate = { TURBO: 0.03, BALANCED: 0.06, QUALITY: 0.10 }[v.rendering_speed] ?? 0.06;
     const mp = (v.custom_width > 0 && v.custom_height > 0)
@@ -382,7 +389,7 @@ const CALCS = {
   MinimaxH3MaxReframe_fal: (v) =>
     v.resolution === "1080p" ? "от $0.08/с" : `${fmt(v.resolution === "480p" ? 0.05 : 0.08)}/с`,
   MinimaxH3MaxExtend_fal: (v) => {
-    const turbo = String(v.model || "").includes("Turbo");
+    const turbo = /turbo/i.test(String(v.model || ""));
     const rate = ({ "480P": 0.05, "768P": 0.08, "1080P": 0.16, "2K": 0.32 }[v.resolution] ?? 0.08) / (turbo ? 2 : 1);
     return `≈ ${fmt(rate * (v.duration || 5))}`;
   },

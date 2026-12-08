@@ -79,7 +79,7 @@ FAL_KEY = ваш-ключ
 | Seedream 5.5 | `bytedance/seedream/v5.5/{text-to-image,edit}` | Дешевле 5.0 Pro: $0.03 за 1K/1.5K, $0.0525 за 2K, $0.1185 за 4K; прозрачный фон, до 10 референсов, выход `alpha` |
 | Kling Image 4.0 | `kling/v4/{text-to-image,image-to-image}` | Нативные 2K/4K/8K, чёткий текст в кадре, серии до 10 картинок из одного промпта, до 10 референсов + элементы; $0.063–0.157 за картинку |
 | FLUX.1 LoRA / FLUX.2 LoRA | `fal-ai/flux-lora[/image-to-image]`, `fal-ai/flux-2/lora[/edit]` | Генерация и правка с тремя слотами LoRA |
-| Qwen Image Max | `fal-ai/qwen-image-max/{text-to-image,edit}` | t2i и edit, промпт на русском и китайском |
+| Qwen Image Max ⚠️ | `alibaba/qwen-image-3/*` (редирект) | **Deprecated:** эндпоинт `qwen-image-max` снят с fal, нода сама шлёт запросы в Qwen Image 3. Для новых воркфлоу используй **Qwen Image 3** |
 | Qwen-Image Edit LoRA | `fal-ai/qwen-image-edit-plus-lora` | Правка по нескольким картинкам с LoRA |
 | Seedream 5.0 Pro | `bytedance/seedream/v5/pro/{text-to-image,edit}` | Генерация и редактирование |
 | Ideogram V4 / V3 Edit | `ideogram/v4`, `fal-ai/ideogram/v3/edit` | Сильная типографика, инпейнт |
@@ -295,9 +295,35 @@ LoRA скачивается в `models/loras`, существующий файл
 ## Как это устроено
 
 **Выходы.** Видео-ноды отдают `video` (нативный тип VIDEO), `video_url` и `local_path` —
-файл уже скачан в `output`. Картиночные отдают `images` и `image_urls`. У части нод есть
-дополнительные выходы: `seed` и `draft_id` у Seedance 2.5, `expanded_prompt` у H3 Max, `caption` у
-FLUX Vision Upscaler, `alpha` у GPT Image 2.5.
+файл уже скачан в `output`. Картиночные отдают `images` и `image_urls` (единые имена
+во всех нодах, включая Fibo 2.0). У части нод есть дополнительные выходы: `seed` и
+`draft_id` у Seedance 2.5, `expanded_prompt` у H3 Max, `actual_prompt` у H3 Image,
+`caption` у FLUX Vision Upscaler, `vgl` у Fibo 2.0, `alpha` у нод с прозрачным фоном
+(GPT Image 2.5/2.6, Seedream 5.5, Ideogram 4.6, MAI-Image-2.7).
+
+**Референсы: слоты и лимит.** У картиночных нод 3–4 сокета `image_N` — это лишь
+удобные ярлыки. Полный лимит модели (например 16 у GPT Image / H3 Image, 10 у
+Seedream 5.5 / FLUX 3.1, 14 у Nano Banana) добирается строкой `extra_image_urls` /
+`image_urls`: туда можно вписать URL **или локальный путь** (файл загрузится в fal
+storage сам). Если референсов больше лимита, лишние отбрасываются с громким
+предупреждением в консоли, а не молча. Подключить IMAGE-сокет сверх объявленных
+нельзя — нода выдаст понятную ошибку со ссылкой на `extra_image_urls`.
+
+**Значения виджетов = идентификаторы.** Поля `model`, `mode`, `video_output_type`
+принимают короткие стабильные значения (`flare`/`sunburst`, `precise`/`creative`,
+`mp4`/`webm`/`mov`/`gif`, `22b`/`22b-distilled`, `max`/`turbo`) — одинаковые у t2i и
+edit одной модели, чтобы скрипты не ломались. Старые человекочитаемые подписи
+оставлены алиасами для совместимости с сохранёнными воркфлоу.
+
+**Seed.** Где эндпоинт fal поддерживает seed, он выведен виджетом и возвращается
+выходом. У FLUX 3.1, Seedream 5.5, MAI-Image-2.7, Kling Image 4.0 и H3 Image
+эндпоинты seed не принимают — повторить кадр точно нельзя; если fal вернёт seed
+или фактический промпт, нода напечатает их в консоль (H3 Image отдаёт `actual_prompt`
+и реальные токены/цену из `usage`).
+
+**Prompt expansion.** По умолчанию выключен у Qwen Image 3 / Max, Ideogram V4 / 4.6
+и H3 Image — промпт идёт как есть, без молчаливого LLM-переписывания (важно для
+сравнения моделей). Включается виджетом `enable_prompt_expansion`.
 
 **Оценка стоимости** считается до запуска по тарифам fal и выводится зелёной строкой в
 заголовке ноды (`web/seedance_cost.js`) и в консоль. Для токенных моделей используется
