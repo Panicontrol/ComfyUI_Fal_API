@@ -103,6 +103,26 @@ def _tensor_batch_to_pil(image_tensor):
     return images
 
 
+def _fal_upload(path, label=None):
+    """upload_file с контекстом: имя файла, HTTP-код и подсказка вместо
+    голого httpx.HTTPStatusError со ссылкой на MDN."""
+    label = label or os.path.basename(str(path))
+    try:
+        return fal_client.upload_file(path)
+    except Exception as e:
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        if status is not None:
+            hint = {401: "проверь FAL_KEY", 403: "у ключа нет прав",
+                    413: "файл слишком велик для провайдера",
+                    429: "слишком много запросов, повтори позже"}.get(status)
+            raise RuntimeError(
+                f"Не удалось загрузить «{label}» в fal storage: HTTP {status}"
+                + (f" — {hint}" if hint else "")) from e
+        raise RuntimeError(
+            f"Не удалось загрузить «{label}» в fal storage "
+            f"({type(e).__name__}: {e})") from e
+
+
 def _upload_pil(img):
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -111,7 +131,7 @@ def _upload_pil(img):
         f.write(buf.read())
         tmp = f.name
     try:
-        return fal_client.upload_file(tmp)
+        return _fal_upload(tmp, "картинка входа")
     finally:
         try:
             os.unlink(tmp)
@@ -333,7 +353,7 @@ def _upload_video_input_ex(video, label="видео", min_duration=2.0, check=No
         fps = _probe_video_fps(src)
         if check is not None:
             check(label, dur, w, h, fps, os.path.getsize(src))
-        return fal_client.upload_file(src), dur, w, h, fps
+        return _fal_upload(src, label), dur, w, h, fps
     finally:
         for p in (tmp_src, tmp_enc):
             if p:
@@ -359,7 +379,7 @@ def _upload_audio_input(audio):
             w.setsampwidth(2)
             w.setframerate(sr)
             w.writeframes(pcm.T.tobytes())
-        return fal_client.upload_file(tmp)
+        return _fal_upload(tmp, "аудио входа")
     finally:
         try:
             os.unlink(tmp)
@@ -391,22 +411,32 @@ def _resolve_media_list(text, limit):
     несколько через запятую.
     Локальные файлы загружаются в fal storage. Строки, не похожие ни на путь,
     ни на URL (например «0» от сдвига виджетов старой ноды), пропускаются
-    с предупреждением."""
+    с предупреждением. Референсы сверх лимита отбрасываются с громким
+    предупреждением — молча терять их нельзя."""
     urls = []
+    lines = _split_media_refs(text)
     if limit is not None and limit <= 0:
+        if lines:
+            print(f"[fal] ВНИМАНИЕ: лимит референсов уже исчерпан — строки "
+                  f"({len(lines)} шт) НЕ отправлены: " + ", ".join(lines[:3])
+                  + (" …" if len(lines) > 3 else ""))
         return urls
-    for line in _split_media_refs(text):
+    if limit is not None and len(lines) > limit:
+        print(f"[fal] ВНИМАНИЕ: референсов {len(lines)} больше лимита {limit} — "
+              f"использованы первые {limit}, остальные НЕ отправлены: "
+              + ", ".join(lines[limit:limit + 3])
+              + (" …" if len(lines) > limit + 3 else ""))
+        lines = lines[:limit]
+    for line in lines:
         if line.lower().startswith(("http://", "https://", "data:")):
             urls.append(line)
         elif os.path.isfile(line):
-            urls.append(fal_client.upload_file(line))
+            urls.append(_fal_upload(line))
         elif any(ch in line for ch in "/\\.") :
             raise RuntimeError(f"Файл не найден и это не URL: {line}")
         else:
             print(f"[fal] строка «{line}» не похожа на путь или URL — пропускаю "
                   f"(если нода старая, пересоздай её: Fix node / удалить и добавить)")
-        if len(urls) >= limit:
-            break
     return urls
 
 
@@ -1338,8 +1368,9 @@ class IdeogramImage:
                 "image": ("IMAGE",),
                 "mask": ("MASK",),
                 "enable_prompt_expansion": ("BOOLEAN", {
-                    "default": True,
-                    "tooltip": "MagicPrompt — дораскрытие промпта (+$0.03)"}),
+                    "default": False,
+                    "tooltip": "MagicPrompt — дораскрытие промпта (+$0.03); "
+                               "выкл по умолчанию: промпт идёт как есть"}),
                 "style_preset": ("STRING", {
                     "default": "",
                     "tooltip": "Только для edit (V3): напр. OIL_PAINTING, "
@@ -1356,7 +1387,7 @@ class IdeogramImage:
     CATEGORY = "fal/Ideogram"
 
     def generate(self, prompt, image_size, rendering_speed, num_images,
-                 image=None, mask=None, enable_prompt_expansion=True,
+                 image=None, mask=None, enable_prompt_expansion=False,
                  style_preset="", custom_width=0, custom_height=0, seed=-1):
         _require_deps()
         if image is not None:
@@ -1434,9 +1465,11 @@ def _ideogram46_cost(quality, big, editing, num_images):
 
 
 class Ideogram46:
-    """Ideogram 4.6 через fal — сильная типографика. Без картинки —
+    """Ideogram 4.6 через fal — сильная типографика. Без картинок —
     text-to-image; с image — edit: источник + до 4 референсов
-    (reference_1..4 / reference_urls, с маской — до 3).
+    (reference_1..4 / reference_urls, с маской — до 3). Если image не
+    подключён, а референсы есть — источником автоматически становится
+    первый референс (fal требует image_url для edit).
 
     Маска: белое в ComfyUI = зона правки (нода сама инвертирует под fal).
     edit_precision = high — точечная правка с восстановлением нетронутых
@@ -1471,7 +1504,8 @@ class Ideogram46:
                     "tooltip": "transparent — только regular без маски"}),
                 "custom_width": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 32}),
                 "custom_height": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 32}),
-                "enable_prompt_expansion": ("BOOLEAN", {"default": True}),
+                "enable_prompt_expansion": ("BOOLEAN", {"default": False, "tooltip":
+                                                        "выкл: промпт идёт как есть, без LLM-переписывания"}),
                 "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
             },
         }
@@ -1486,7 +1520,7 @@ class Ideogram46:
                  reference_3=None, reference_4=None, reference_urls="",
                  edit_precision="regular", context_window="none",
                  background="auto", custom_width=0, custom_height=0,
-                 enable_prompt_expansion=True, seed=-1):
+                 enable_prompt_expansion=False, seed=-1):
         _require_deps()
         custom = custom_width > 0 and custom_height > 0
         px = custom_width * custom_height if custom else 1024 * 1024
@@ -1502,12 +1536,17 @@ class Ideogram46:
         }
         _seed_arg(args, seed)
 
-        if image is None:
-            if mask is not None or any(r is not None for r in
-                                       (reference_1, reference_2, reference_3, reference_4)) \
-                    or reference_urls.strip():
+        # референсы собираем заранее: без image первый станет источником
+        refs = []
+        for r in (reference_1, reference_2, reference_3, reference_4):
+            if r is not None and len(refs) < 5:
+                refs += _upload_image_input(r, 5 - len(refs))
+        refs += _resolve_media_list(reference_urls, 5 - len(refs))
+
+        if image is None and not refs:
+            if mask is not None:
                 raise RuntimeError(
-                    "Маска/референсы подключены, но нет источника — подключи image.")
+                    "Маска подключена, но нет картинки — подключи image.")
             args["image_size"] = ({"width": custom_width, "height": custom_height}
                                   if custom else image_size)
             if background != "auto":
@@ -1516,17 +1555,17 @@ class Ideogram46:
             editing = False
         else:
             editing = True
-            refs = []
-            for r in (reference_1, reference_2, reference_3, reference_4):
-                if r is not None and len(refs) < 4:
-                    refs += _upload_image_input(r, 4 - len(refs))
-            refs += _resolve_media_list(reference_urls, 4 - len(refs))
+            if image is not None:
+                args["image_url"] = _upload_image_input(image, 1)[0]
+            else:
+                args["image_url"] = refs.pop(0)
+                print("[fal ideogram-4.6] image не подключён — источником взят "
+                      "первый референс, остальные ушли в reference_image_urls")
             max_refs = 3 if mask is not None else 4
             if len(refs) > max_refs:
                 raise RuntimeError(
                     f"Ideogram 4.6 edit: референсов {len(refs)} — максимум "
                     f"{max_refs}" + (" с маской" if mask is not None else "") + ".")
-            args["image_url"] = _upload_image_input(image, 1)[0]
             if refs:
                 args["reference_image_urls"] = refs
             if mask is not None:
@@ -1784,13 +1823,13 @@ class SeedreamV55:
 
 QWEN_SIZES = ["square_hd", "square", "portrait_4_3", "portrait_16_9",
               "landscape_4_3", "landscape_16_9"]
-_QWEN_PRICE = 0.075  # $ за изображение
 
 
 class QwenImageMax:
-    """Qwen Image Max: без картинок — text-to-image, с подключёнными
-    image_1..image_3 — edit (инструкции по референсам, до 3 картинок).
-    Промпт до 800 символов, поддерживает русский/английский/китайский."""
+    """DEPRECATED: эндпоинт qwen-image-max снят с fal — нода автоматически
+    перенаправляет запросы на alibaba/qwen-image-3 (тарифы $0.04/$0.075).
+    Для новых воркфлоу используй ноду Qwen Image 3.
+    Без картинок — text-to-image, с image_1..image_3 — edit."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -1800,7 +1839,7 @@ class QwenImageMax:
                 "image_size": (QWEN_SIZES, {"default": "landscape_16_9"}),
                 "num_images": ("INT", {"default": 1, "min": 1, "max": 4}),
                 "enable_prompt_expansion": ("BOOLEAN", {
-                    "default": True,
+                    "default": False,
                     "tooltip": "LLM-дораскрытие промпта на стороне Qwen"}),
             },
             "optional": {
@@ -1832,8 +1871,13 @@ class QwenImageMax:
 
         size = ({"width": custom_width, "height": custom_height}
                 if custom_width > 0 and custom_height > 0 else image_size)
+        if custom_width > 0 and custom_height > 0 \
+                and custom_width * custom_height > 2048 * 2048:
+            raise RuntimeError(
+                f"Qwen Image 3: размер {custom_width}x{custom_height} больше "
+                f"лимита 2048x2048 px — уменьши кастомный размер.")
         args = {
-            "prompt": prompt[:800],
+            "prompt": prompt[:5000],
             "image_size": size,
             "num_images": num_images,
             "enable_prompt_expansion": enable_prompt_expansion,
@@ -1845,11 +1889,17 @@ class QwenImageMax:
 
         if urls:
             args["image_urls"] = urls
-            endpoint = "fal-ai/qwen-image-max/edit"
+            endpoint = "alibaba/qwen-image-3/edit"
         else:
-            endpoint = "fal-ai/qwen-image-max/text-to-image"
+            endpoint = "alibaba/qwen-image-3/text-to-image"
+        print("[fal] ВНИМАНИЕ: эндпоинт qwen-image-max снят с fal — нода "
+              "перенаправлена на alibaba/qwen-image-3 (обнови воркфлоу на "
+              "ноду Qwen Image 3)")
+        px = (custom_width * custom_height if custom_width > 0 and custom_height > 0
+              else _PRESET_PX.get(image_size, 1024 * 1024))
+        per = _QWEN3_PRICE_2K if px > 1536 * 1536 else _QWEN3_PRICE_1K
         print(f"[fal {endpoint}] ориентировочная стоимость: "
-              f"~${_QWEN_PRICE * num_images:.3f} ({num_images} шт)")
+              f"~${per * num_images:.3f} ({num_images} шт)")
         result = _run_request(endpoint, args, est_seconds=30 * num_images)
         img_urls = [i["url"] for i in (result or {}).get("images", [])
                     if i.get("url")]
@@ -1880,7 +1930,7 @@ class QwenImage3:
                 "image_size": (["auto"] + QWEN_SIZES, {"default": "square_hd"}),
                 "num_images": ("INT", {"default": 1, "min": 1, "max": 6}),
                 "enable_prompt_expansion": ("BOOLEAN", {
-                    "default": True,
+                    "default": False,
                     "tooltip": "LLM-дораскрытие промпта на стороне Qwen"}),
             },
             "optional": {
@@ -1902,7 +1952,7 @@ class QwenImage3:
     CATEGORY = "fal/Qwen"
 
     def generate(self, prompt, image_size="square_hd", num_images=1,
-                 enable_prompt_expansion=True, image_1=None, image_2=None,
+                 enable_prompt_expansion=False, image_1=None, image_2=None,
                  image_3=None, extra_image_urls="", negative_prompt="",
                  custom_width=0, custom_height=0, output_format="png", seed=-1):
         _require_deps()
@@ -2128,7 +2178,7 @@ class Fibo2Edit:
         }
 
     RETURN_TYPES = ("IMAGE", "STRING", "STRING")
-    RETURN_NAMES = ("image", "image_url", "vgl")
+    RETURN_NAMES = ("images", "image_urls", "vgl")
     FUNCTION = "edit"
     CATEGORY = "fal/Bria"
 
@@ -3271,7 +3321,7 @@ def _upload_lora(ref):
         return _LORA_URL_CACHE[key]
     print(f"[fal] загружаю LoRA {os.path.basename(ref)} "
           f"({st.st_size / 1e6:.0f} МБ) в fal storage — первый раз может занять время")
-    url = fal_client.upload_file(ref)
+    url = _fal_upload(ref, f"LoRA {os.path.basename(str(ref))}")
     _LORA_URL_CACHE[key] = url
     return url
 
@@ -4395,7 +4445,8 @@ _LTX_CAMERA = ["none", "dolly_in", "dolly_out", "dolly_left", "dolly_right",
 
 # $ за мегапиксель сгенерированного видео (ширина x высота x кадры)
 _LTX_RATE_MP = {"quality": 0.001605, "distilled": 0.001205}
-_LTX_MODELS = ["22B quality", "22B distilled (быстрее и дешевле)"]
+_LTX_MODELS = ["22b", "22b-distilled",
+               "22B quality", "22B distilled (быстрее и дешевле)"]
 
 
 def _ltx_frames(n):
@@ -4419,10 +4470,13 @@ def _ltx_dims(video_size, cw, ch, image=None):
 
 
 _LTX_OUTPUT = {
+    "mp4": "X264 (.mp4)",
+    "webm": "VP9 (.webm)",
+    "mov": "PRORES4444 (.mov)",
+    "gif": "GIF (.gif)",
     "mp4 (H.264)": "X264 (.mp4)",
     "webm (VP9)": "VP9 (.webm)",
     "mov (ProRes 4444, без потерь)": "PRORES4444 (.mov)",
-    "gif": "GIF (.gif)",
 }
 _LTX_OUTPUT_EXT = {"X264 (.mp4)": ".mp4", "VP9 (.webm)": ".webm",
                    "PRORES4444 (.mov)": ".mov", "GIF (.gif)": ".gif"}
@@ -5050,7 +5104,7 @@ class MinimaxH3Reference:
 # ---------------------------------------------------------------------------
 
 _H3MAX_RES = ["768P", "480P"]
-_H3MAX_MODELS = ["H3 Max", "H3 Max Turbo (быстрее и вдвое дешевле)"]
+_H3MAX_MODELS = ["max", "turbo", "H3 Max", "H3 Max Turbo (быстрее и вдвое дешевле)"]
 _H3MAX_EXPANSION = ["balanced", "quality"]
 _H3MAX_ASPECTS = _H3_ASPECTS
 
@@ -5066,7 +5120,7 @@ _H3MAX_RETURN_NAMES = RETURN_NAMES + ("expanded_prompt",)
 
 
 def _h3max_tier(model):
-    return "turbo" if "Turbo" in model else "max"
+    return "turbo" if "turbo" in str(model).lower() else "max"
 
 
 def _h3max_cost(model, resolution, duration):
@@ -6386,7 +6440,10 @@ _GPT25_PRICES = [
                    "xhigh": 0.17790, "max": 0.40026}),
 ]
 
-_GPT25_MODELS = ["flare (быстрее, для потока)", "sunburst (точнее, для финала)"]
+# Первые значения — идентификаторы (стабильный контракт для API/скриптов);
+# человекочитаемые подписи оставлены в конце для старых воркфлоу.
+_GPT25_MODELS = ["flare", "sunburst",
+                 "flare (быстрее, для потока)", "sunburst (точнее, для финала)"]
 _GPT25_QUALITY = ["high", "auto", "low", "medium", "xhigh", "max"]
 _GPT25_BACKGROUND = ["auto", "transparent", "opaque"]
 _GPT25_FORMATS = ["png", "webp", "jpeg"]
@@ -6485,7 +6542,8 @@ class GPTImage25:
         return {
             "required": {
                 "prompt": ("STRING", {"multiline": True, "default": ""}),
-                "model": (_GPT25_MODELS, {"default": _GPT25_MODELS[0]}),
+                "model": (_GPT25_MODELS, {"default": _GPT25_MODELS[0], "tooltip":
+                                            "flare — быстрее, для потока; sunburst — точнее, для финала"}),
                 "image_size": (GPT_IMAGE_SIZES, {"default": "landscape_4_3"}),
                 "quality": (_GPT25_QUALITY, {
                     "default": "high",
@@ -6699,7 +6757,8 @@ class GPTImage26:
         return {
             "required": {
                 "prompt": ("STRING", {"multiline": True, "default": ""}),
-                "model": (_GPT25_MODELS, {"default": _GPT25_MODELS[0]}),
+                "model": (_GPT25_MODELS, {"default": _GPT25_MODELS[0], "tooltip":
+                                            "flare — быстрее, для потока; sunburst — точнее, для финала"}),
                 "image_size": (GPT_IMAGE_SIZES, {"default": "landscape_4_3"}),
                 "quality": (_GPT25_QUALITY, {"default": "high"}),
                 "reasoning_effort": (_GPT26_REASONING, {
@@ -6985,7 +7044,7 @@ class MinimaxH3Image:
                 "image_size": (["auto"] + IMG_SIZES, {"default": "auto"}),
                 "num_images": ("INT", {"default": 1, "min": 1, "max": 10}),
                 "enable_prompt_expansion": ("BOOLEAN", {
-                    "default": True,
+                    "default": False,
                     "tooltip": "LLM переписывает промпт в подробное описание; "
                                "при сбое expansion запрос падает, а не генерирует как есть"}),
             },
@@ -6998,7 +7057,7 @@ class MinimaxH3Image:
     CATEGORY = "fal/MiniMax"
 
     def generate(self, prompt, tier="standard", image_size="auto", num_images=1,
-                 enable_prompt_expansion=True, image_1=None, image_2=None,
+                 enable_prompt_expansion=False, image_1=None, image_2=None,
                  image_3=None, image_4=None, extra_image_urls="",
                  custom_width=0, custom_height=0, output_format="png", **kw):
         _require_deps()
@@ -7260,7 +7319,8 @@ class LucidFluxRestore:
 # FLUX Video Upscale (Black Forest Labs) — апскейл видео на FLUX 3
 # ---------------------------------------------------------------------------
 
-_FVU_MODES = ["precise (точно по исходнику)", "creative (дорисовка деталей)"]
+_FVU_MODES = ["precise", "creative",
+              "precise (точно по исходнику)", "creative (дорисовка деталей)"]
 
 # $ за секунду выданного видео: режим -> тир разрешения
 _FVU_RATE = {
@@ -8405,7 +8465,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "Fibo2Edit_fal": "Bria Fibo 2.0 Edit (fal)",
     "Flux3KleinEdit_fal": "FLUX.3 Klein Edit (fal)",
     "Flux31Image_fal": "FLUX 3.1 Image / Fast (fal)",
-    "QwenImageMax_fal": "Qwen Image Max (fal)",
+    "QwenImageMax_fal": "Qwen Image Max (fal, deprecated → Qwen Image 3)",
     "QwenImage3_fal": "Qwen Image 3 (fal)",
     "SeedreamV5Pro_fal": "Seedream 5.0 Pro (fal)",
     "SeedreamV55_fal": "Seedream 5.5 (fal)",
@@ -8435,3 +8495,50 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MinimaxH3Max3DToVideo_fal": "MiniMax H3 Max 3D-to-Video (fal)",
     "MinimaxH3MaxStyles_fal": "MiniMax H3 Max Styles (fal)",
 }
+
+
+# ---------------------------------------------------------------------------
+# Защита от лишних входов: ComfyUI доносит необъявленные сокеты до метода,
+# и без этой обёртки падение выглядит как «got an unexpected keyword argument
+# 'image_5'» (или молча проглатывается **kwargs). Здесь — понятная ошибка
+# с подсказкой про extra_image_urls, до любых трат на загрузку и генерацию.
+# ---------------------------------------------------------------------------
+
+def _install_extra_input_guard():
+    import functools
+    for _node_id, cls in NODE_CLASS_MAPPINGS.items():
+        fn_name = getattr(cls, "FUNCTION", None)
+        if not fn_name:
+            continue
+        orig = getattr(cls, fn_name, None)
+        if orig is None or getattr(orig, "_fal_guarded", False):
+            continue
+        try:
+            it = cls.INPUT_TYPES()
+        except Exception:
+            continue
+        allowed = (set(it.get("required", {})) | set(it.get("optional", {}))
+                   | set(it.get("hidden", {})))
+
+        def make_guard(orig=orig, allowed=allowed, cls=cls):
+            @functools.wraps(orig)
+            def guarded(self, *a, **kw):
+                extra = sorted(k for k in kw if k not in allowed)
+                if extra:
+                    refs = [k for k in extra if k.startswith(
+                        ("image_", "reference_", "video_", "audio_"))]
+                    hint = (" У ноды фиксированное число слотов референсов; "
+                            "остальные добавь через extra_image_urls / "
+                            "image_urls (локальные пути там тоже работают)."
+                            if refs else "")
+                    raise RuntimeError(
+                        f"{cls.__name__}: необъявленные входы "
+                        f"{', '.join(extra)} — нода их не принимает." + hint)
+                return orig(self, *a, **kw)
+            guarded._fal_guarded = True
+            return guarded
+
+        setattr(cls, fn_name, make_guard())
+
+
+_install_extra_input_guard()
