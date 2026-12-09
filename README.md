@@ -1,6 +1,6 @@
 # ComfyUI Fal API
 
-Кастомные ноды ComfyUI для [fal.ai](https://fal.ai) — 59 узлов поверх облачных моделей:
+Кастомные ноды ComfyUI для [fal.ai](https://fal.ai) — 55 узлов поверх облачных моделей:
 видео (Seedance, LTX-2.3, MiniMax H3, Kling 4.0, Wan), картинки (FLUX, GPT Image,
 Qwen, Seedream, Ideogram, Nano Banana, Kling Image, MAI-Image, H3 Image),
 апскейл и реставрация, сегментация, обучение LoRA. Локальная видеокарта не нужна — всё считается на стороне fal.
@@ -51,7 +51,6 @@ FAL_KEY = ваш-ключ
 | Seedance 2.5 Video | `bytedance/seedance-2.5/{text,image}-to-video` (+`flash`) | До 30 с одним дублем, до 4K, первый и последний кадр; `tier` flash — быстрый уровень до 720p; `draft` — черновик в 480p с выходом `draft_id` |
 | Seedance 2.5 Reference-to-Video | `bytedance/seedance-2.5/reference-to-video` (+`flash`) | До 30 картинок + 10 видео + 10 аудио, всего 50 файлов (flash: 10 + 5 + 5); `task`: reference, editing (правка видео), extension (продолжение, одно видео до 120 с), auto — см. [лимиты на вход и режим task](#seedance-лимиты-на-вход-и-режим-task) |
 | Seedance 2.5 Draft Complete | `bytedance/seedance-2.5/draft/complete` | Досчёт черновика по `draft_id` в 1080p или 4K — тот же дубль; 14 дней, оплачивается сверх черновика |
-| Seedance 1.5 Pro Text / Image-to-Video | `fal-ai/bytedance/seedance/v1.5/pro/*` | Дешевле, 4–12 с, до 1080p |
 | LTX-2.3 Video LoRA | `fal-ai/ltx-2.3-22b[/distilled]/{text,image,reference-video}-to-video[/lora]` | t2v / i2v / reference, звук, 3 слота LoRA, LoRA движения камеры |
 | LTX-2.3 Extend Video | `fal-ai/ltx-2.3-quality/extend-video[/lora]` | Продолжает ролик вперёд или назад |
 | LTX-2.3 Reframe | `fal-ai/ltx-2.3/reframe` | Меняет соотношение сторон, дорисовывая кадр |
@@ -68,7 +67,7 @@ FAL_KEY = ваш-ключ
 | Kling Video | `fal-ai/kling-video/<версия>/<тир>/*-to-video` | 2.6 Pro (только image-to-video, со звуком) и 2.1 master (t2v + i2v). Режимы 2.1 pro / standard удалены: их text-to-video снят с fal |
 | Kling 4.0 Video | `kling/v4/{text,image}-to-video` (+`flash`) | 3–30 с, 720p/1080p/4K, 10-битный HDR, первый/последний кадр, до 8 ключевых кадров, многосценный `multi_prompt`; flash — 720p, 3–20 с, $0.094/с |
 | Kling 4.0 Reference-to-Video | `kling/v4/reference-to-video` (+`flash`), `kling/v4/flash/video-to-video` | До 10 картинок + 5 видео + 7 элементов (персонажи с видами/видео/голосом); `task: editing` на flash — правка исходного ролика; `keep_audio` |
-| Wan 2.2 LoRA Video | `fal-ai/wan/v2.2-a14b/*/lora` | t2v / i2v с пользовательскими LoRA |
+| Wan 3.0 Video | `alibaba/wan-3.0/{text,image,reference}-to-video` | 2–30 с одним дублем, до 1080p, звук; i2v с первым/последним кадром; reference: 10 картинок + 5 видео + 5 аудио, `web_url`/`file_url` через `enable_thinking`. $0.05/0.10/0.20 за секунду |
 
 ### Картинки
 
@@ -79,11 +78,10 @@ FAL_KEY = ваш-ключ
 | GPT Image 2.6 Flare / Sunburst | `openai/gpt-image-2.6/{flare,sunburst}/*` | Всё, что 2.5, плюс `reasoning_effort`, правка по рисованной разметке (`markup`), анимированный GIF и векторный SVG |
 | Seedream 5.5 | `bytedance/seedream/v5.5/{text-to-image,edit}` | Дешевле 5.0 Pro: $0.03 за 1K/1.5K, $0.0525 за 2K, $0.1185 за 4K; прозрачный фон, до 10 референсов, выход `alpha` |
 | Kling Image 4.0 | `kling/v4/{text-to-image,image-to-image}` | Нативные 2K/4K/8K, чёткий текст в кадре, серии до 10 картинок из одного промпта, до 10 референсов + элементы; $0.063–0.157 за картинку |
-| FLUX.1 LoRA / FLUX.2 LoRA | `fal-ai/flux-lora[/image-to-image]`, `fal-ai/flux-2/lora[/edit]` | Генерация и правка с тремя слотами LoRA |
+| FLUX.2 LoRA | `fal-ai/flux-2/lora[/edit]` | Генерация и правка с тремя слотами LoRA |
 | Qwen Image Max ⚠️ | `alibaba/qwen-image-3/*` (редирект) | **Deprecated:** эндпоинт `qwen-image-max` снят с fal, нода сама шлёт запросы в Qwen Image 3. Для новых воркфлоу используй **Qwen Image 3** |
 | Qwen-Image Edit LoRA | `fal-ai/qwen-image-edit-plus-lora` | Правка по нескольким картинкам с LoRA |
 | Seedream 5.0 Pro | `bytedance/seedream/v5/pro/{text-to-image,edit}` | Генерация и редактирование |
-| Ideogram V4 / V3 Edit | `ideogram/v4`, `fal-ai/ideogram/v3/edit` | Сильная типографика, инпейнт |
 | Nano Banana 2 / 2.1 / Pro Edit | `fal-ai/nano-banana-{2,pro}/edit`, `google/nano-banana-2.1/edit` | Правка по референсам (до 14); 2.1 считается по токенам, ~$0.04 за 1K |
 | Bria Fibo 2.0 Edit | `bria/fibo-2/edit` | Правка по инструкции, до 4 картинок `<image_1>…`, правка по маске; возвращает VGL (JSON-промпт) для доработки. $0.04 |
 | FLUX.3 Klein Edit | `blackforestlabs/flux-3/klein/edit-image` | Правка и композиция по 1–10 референсам, раскладка боксами. Плановая цена ~$0.009 за 1K |
@@ -297,13 +295,14 @@ LoRA скачивается в `models/loras`, существующий файл
 `draft_id` у Seedance 2.5, `expanded_prompt` у H3 Max, `actual_prompt` у H3 Image,
 (GPT Image 2.5/2.6, Seedream 5.5, Ideogram 4.6, MAI-Image-2.7).
 
-**Референсы: слоты и лимит.** У картиночных нод 3–4 сокета `image_N` — это лишь
-удобные ярлыки. Полный лимит модели (например 16 у GPT Image / H3 Image, 10 у
-Seedream 5.5 / FLUX 3.1, 14 у Nano Banana) добирается строкой `extra_image_urls` /
-`image_urls`: туда можно вписать URL **или локальный путь** (файл загрузится в fal
-storage сам). Если референсов больше лимита, лишние отбрасываются с громким
-предупреждением в консоли, а не молча. Подключить IMAGE-сокет сверх объявленных
-нельзя — нода выдаст понятную ошибку со ссылкой на `extra_image_urls`.
+**Референсы: `images_batch` вместо десятка сокетов.** У картиночных нод есть
+вход `images_batch` (IMAGE): **каждый кадр батча становится отдельным референсом**.
+Подключите Load Image с очередью или любой нод, отдающий батч, — и все кадры уйдут
+референсами, до лимита модели (16 у GPT Image / H3 Image, 10 у Seedream 5.5 /
+FLUX 3.1, 14 у Nano Banana, 5 у MAI, 4 у Ideogram 4.6, 3 у Qwen 3). Порядок:
+сначала кадры батча, потом сокеты `image_N`, потом строки `extra_image_urls` /
+`image_urls` (там тоже работают локальные пути). Лишние сверх лимита отбрасываются
+с предупреждением в консоли, а IMAGE-сокет сверх объявленных даёт понятную ошибку.
 
 **Значения виджетов = идентификаторы.** Поля `model`, `mode`, `video_output_type`
 принимают короткие стабильные значения (`flare`/`sunburst`, `precise`/`creative`,
@@ -317,7 +316,7 @@ edit одной модели, чтобы скрипты не ломались. �
 или фактический промпт, нода напечатает их в консоль (H3 Image отдаёт `actual_prompt`
 и реальные токены/цену из `usage`).
 
-**Prompt expansion.** По умолчанию выключен у Qwen Image 3 / Max, Ideogram V4 / 4.6
+**Prompt expansion.** По умолчанию выключен у Qwen Image 3 / Max, Ideogram 4.6
 и H3 Image — промпт идёт как есть, без молчаливого LLM-переписывания (важно для
 сравнения моделей). Включается виджетом `enable_prompt_expansion`.
 
