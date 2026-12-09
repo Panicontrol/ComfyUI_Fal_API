@@ -400,10 +400,11 @@ const CALCS = {
     const rate = { "480P": 0.05, "768P": 0.08, "1080P": 0.16, "2K": 0.32 }[v.resolution] ?? 0.08;
     return `${fmt(rate)}/с`;
   },
-  WanLoraVideo_fal: (v) => {
-    const fps = v.frames_per_second || 16;
-    const secs = (v.num_frames || 81) / (fps || 16);
-    return `≈ ${fmt(secs * 0.1)}`;
+  // Wan 3.0: $ за секунду по разрешению; 0 = умная длительность (оценка по 8 с)
+  Wan30Video_fal: (v) => {
+    const rate = { "480p": 0.05, "720p": 0.10, "1080p": 0.20 }[v.resolution] ?? 0.10;
+    const secs = v.duration > 0 ? v.duration : 8;
+    return `≈ ${fmt(rate * secs)}${v.duration > 0 ? "" : "+"}`;
   },
 };
 

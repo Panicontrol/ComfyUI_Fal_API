@@ -8,7 +8,6 @@ ComfyUI-fal-Seedance
     уровень flash, черновик с досчётом в 1080p / 4K
   - Seedance 2.0: Text-to-Video, Image-to-Video (+end frame), Reference-to-Video
     (референсы: до 9 картинок, до 3 видео, до 3 аудио), уровни fast и mini
-  - Seedance 1.5 Pro: Text-to-Video, Image-to-Video
 
 API-ключ: переменная окружения FAL_KEY или файл config.ini рядом с этим файлом:
     [API]
@@ -600,8 +599,6 @@ _RES_H = {"480p": 480, "720p": 720, "1080p": 1080, "4k": 2160}
 
 # Seedance: токены = w*h*24*сек/1024. Тарифы fal на ноябрь 2026, $ за 1000
 # токенов: (без видео-референса, с видео-референсом) по разрешению.
-_SEEDANCE15_AUDIO_RATE = 2.4 / 1e6    # $ за токен со звуком
-_SEEDANCE15_RATE = 1.2 / 1e6          # $ за токен без звука
 _SD25_RATES = {"1080p": (0.0234, 0.0140), "4k": (0.0094, 0.0058)}
 _SD25_RATE_BASE = (0.0214, 0.0128)    # 480p и 720p (~$0.47/с в 720p)
 _SD25_FLASH_RATE = (0.014, 0.014 * 0.614)       # Flash: ~$0.30/с в 720p
@@ -676,13 +673,6 @@ def _video_cost_text(endpoint, args, extra_seconds=0.0, has_video=False):
             return (f"~${base + per_sec * lo:.2f}–${base + per_sec * hi:.2f} "
                     f"(auto, {lo}–{hi} с{tail})")
         return f"~${base + per_sec * int(dur):.2f} ({dur} с{tail})"
-    per_sec = tokens_per_sec * (_SEEDANCE15_AUDIO_RATE
-                                if args.get("generate_audio", True)
-                                else _SEEDANCE15_RATE)
-    lo, hi = 4, 12
-    if dur in (None, "auto"):
-        return f"~${per_sec * lo:.2f}–${per_sec * hi:.2f} (auto, {lo}–{hi} с)"
-    return f"~${per_sec * int(dur):.2f} ({dur} с)"
 
 
 def _gpt_cost_text(args):
@@ -759,7 +749,6 @@ def _finish(url, prefix, ext=None):
 
 
 DURATIONS_20 = ["auto"] + [str(i) for i in range(4, 16)]      # Seedance 2.0: auto, 4..15
-DURATIONS_15 = [str(i) for i in range(4, 13)]                 # Seedance 1.5: 4..12
 ASPECTS_20 = ["auto", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
 ASPECTS_15 = ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
 
@@ -1237,98 +1226,9 @@ class GPTImage2Edit:
 
 
 # ---------------------------------------------------------------------------
-# Seedance 1.5 Pro
+# Ideogram — вспомогательные маски
 # ---------------------------------------------------------------------------
 
-class Seedance15ProTextToVideo:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "prompt": ("STRING", {"multiline": True, "default": ""}),
-                "resolution": (["720p", "480p", "1080p"], {"default": "720p"}),
-                "duration": (DURATIONS_15, {"default": "5"}),
-                "aspect_ratio": (ASPECTS_15, {"default": "16:9"}),
-                "generate_audio": ("BOOLEAN", {"default": True}),
-                "camera_fixed": ("BOOLEAN", {"default": False}),
-            },
-            "optional": {
-                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
-                "duration_override": DURATION_OVERRIDE_INPUT,
-            },
-        }
-
-    RETURN_TYPES = RETURN_TYPES
-    RETURN_NAMES = RETURN_NAMES
-    FUNCTION = "generate"
-    CATEGORY = CATEGORY
-
-    def generate(self, prompt, resolution, duration, aspect_ratio,
-                 generate_audio, camera_fixed, duration_override=0.0, seed=-1):
-        _require_deps()
-        args = {
-            "prompt": prompt,
-            "resolution": resolution,
-            "duration": _duration_value(duration, duration_override, 4, 12),
-            "aspect_ratio": aspect_ratio,
-            "generate_audio": generate_audio,
-            "camera_fixed": camera_fixed,
-        }
-        _seed_arg(args, seed)
-        return _finish(_run("fal-ai/bytedance/seedance/v1.5/pro/text-to-video", args),
-                       "seedance15_t2v")
-
-
-class Seedance15ProImageToVideo:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "image": ("IMAGE",),
-                "prompt": ("STRING", {"multiline": True, "default": ""}),
-                "resolution": (["720p", "480p", "1080p"], {"default": "720p"}),
-                "duration": (DURATIONS_15, {"default": "5"}),
-                "generate_audio": ("BOOLEAN", {"default": True}),
-                "camera_fixed": ("BOOLEAN", {"default": False}),
-            },
-            "optional": {
-                "end_image": ("IMAGE",),
-                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
-                "duration_override": DURATION_OVERRIDE_INPUT,
-            },
-        }
-
-    RETURN_TYPES = RETURN_TYPES
-    RETURN_NAMES = RETURN_NAMES
-    FUNCTION = "generate"
-    CATEGORY = CATEGORY
-
-    def generate(self, image, prompt, resolution, duration,
-                 generate_audio, camera_fixed, end_image=None,
-                 duration_override=0.0, seed=-1):
-        _require_deps()
-        args = {
-            "prompt": prompt,
-            "image_url": _upload_image_input(image, 1)[0],
-            "resolution": resolution,
-            "duration": _duration_value(duration, duration_override, 4, 12),
-            "generate_audio": generate_audio,
-            "camera_fixed": camera_fixed,
-        }
-        if end_image is not None:
-            args["end_image_url"] = _upload_image_input(end_image, 1)[0]
-        _seed_arg(args, seed)
-        return _finish(_run("fal-ai/bytedance/seedance/v1.5/pro/image-to-video", args),
-                       "seedance15_i2v")
-
-
-# ---------------------------------------------------------------------------
-# Ideogram (V4 text-to-image, V3 edit/inpaint)
-# ---------------------------------------------------------------------------
-
-IDEOGRAM_SIZES = ["square_hd", "square", "portrait_4_3", "portrait_16_9",
-                  "landscape_4_3", "landscape_16_9"]
-IDEOGRAM_SPEED = ["BALANCED", "TURBO", "QUALITY"]
 _IDEOGRAM_RATE = {"TURBO": 0.03, "BALANCED": 0.06, "QUALITY": 0.10}  # $ за МП
 
 
@@ -1340,96 +1240,6 @@ def _mask_to_bw_url(mask):
     g = (np.clip(arr, 0, 1) * 255).astype(np.uint8)
     rgb = np.stack([g, g, g], axis=-1)
     return _upload_pil(Image.fromarray(rgb, mode="RGB"))
-
-
-def _ideogram_cost(size, cw, ch, speed, num_images, expand):
-    mp = (cw * ch / 1e6) if (cw > 0 and ch > 0) else 1.0  # пресеты ~1 МП
-    cost = _IDEOGRAM_RATE.get(speed, 0.06) * mp * num_images
-    if expand:
-        cost += 0.03
-    return cost
-
-
-class IdeogramImage:
-    """Ideogram через fal. Без картинки — text-to-image (V4). С подключёнными
-    image + mask — инпейнт/редактирование (V3 edit): белое на маске = зона правки."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "prompt": ("STRING", {"multiline": True, "default": ""}),
-                "image_size": (IDEOGRAM_SIZES, {"default": "square_hd"}),
-                "rendering_speed": (IDEOGRAM_SPEED, {"default": "BALANCED"}),
-                "num_images": ("INT", {"default": 1, "min": 1, "max": 8}),
-            },
-            "optional": {
-                "image": ("IMAGE",),
-                "mask": ("MASK",),
-                "enable_prompt_expansion": ("BOOLEAN", {
-                    "default": False,
-                    "tooltip": "MagicPrompt — дораскрытие промпта (+$0.03); "
-                               "выкл по умолчанию: промпт идёт как есть"}),
-                "style_preset": ("STRING", {
-                    "default": "",
-                    "tooltip": "Только для edit (V3): напр. OIL_PAINTING, "
-                               "WATERCOLOR, POP_ART; пусто = без пресета"}),
-                "custom_width": ("INT", {"default": 0, "min": 0, "max": 2048, "step": 32}),
-                "custom_height": ("INT", {"default": 0, "min": 0, "max": 2048, "step": 32}),
-                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
-            },
-        }
-
-    RETURN_TYPES = ("IMAGE", "STRING")
-    RETURN_NAMES = ("images", "image_urls")
-    FUNCTION = "generate"
-    CATEGORY = "fal/Ideogram"
-
-    def generate(self, prompt, image_size, rendering_speed, num_images,
-                 image=None, mask=None, enable_prompt_expansion=False,
-                 style_preset="", custom_width=0, custom_height=0, seed=-1):
-        _require_deps()
-        if image is not None:
-            if mask is None:
-                raise RuntimeError(
-                    "Для редактирования Ideogram (V3 edit) нужна маска: подключи "
-                    "MASK (белое = зона, которую перерисовать). Без картинки — "
-                    "это text-to-image V4.")
-            args = {
-                "prompt": prompt,
-                "image_url": _upload_image_input(image, 1)[0],
-                "mask_url": _mask_to_bw_url(mask),
-                "rendering_speed": rendering_speed,
-                "num_images": num_images,
-                "expand_prompt": enable_prompt_expansion,
-            }
-            if style_preset.strip():
-                args["style_preset"] = style_preset.strip()
-            _seed_arg(args, seed)
-            endpoint = "fal-ai/ideogram/v3/edit"
-        else:
-            size = ({"width": custom_width, "height": custom_height}
-                    if custom_width > 0 and custom_height > 0 else image_size)
-            args = {
-                "prompt": prompt,
-                "image_size": size,
-                "rendering_speed": rendering_speed,
-                "num_images": num_images,
-                "enable_prompt_expansion": enable_prompt_expansion,
-                "output_format": "png",
-            }
-            _seed_arg(args, seed)
-            endpoint = "ideogram/v4"
-        cost = _ideogram_cost(image_size, custom_width, custom_height,
-                              rendering_speed, num_images, enable_prompt_expansion)
-        print(f"[fal {endpoint}] ориентировочная стоимость: ~${cost:.3f} "
-              f"({num_images} шт, {rendering_speed})")
-        result = _run_request(endpoint, args, est_seconds=15 * num_images)
-        img_urls = [i["url"] for i in (result or {}).get("images", [])
-                    if i.get("url")]
-        if not img_urls:
-            raise RuntimeError(f"fal не вернул изображения: {result}")
-        return _download_images_as_tensor(img_urls), "\n".join(img_urls)
 
 
 # ---------------------------------------------------------------------------
@@ -1491,6 +1301,7 @@ class Ideogram46:
             "optional": {
                 "image": ("IMAGE", {"tooltip": "источник для edit"}),
                 "mask": ("MASK", {"tooltip": "белое = зона правки (инвертируется под fal)"}),
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
                 "reference_1": ("IMAGE",), "reference_2": ("IMAGE",),
                 "reference_3": ("IMAGE",), "reference_4": ("IMAGE",),
                 "reference_urls": ("STRING", {"multiline": True, "default": ""}),
@@ -1515,7 +1326,7 @@ class Ideogram46:
     CATEGORY = "fal/Ideogram"
 
     def generate(self, prompt, quality="medium", num_images=1, image_size="auto",
-                 image=None, mask=None, reference_1=None, reference_2=None,
+                 images_batch=None, image=None, mask=None, reference_1=None, reference_2=None,
                  reference_3=None, reference_4=None, reference_urls="",
                  edit_precision="regular", context_window="none",
                  background="auto", custom_width=0, custom_height=0,
@@ -1536,7 +1347,8 @@ class Ideogram46:
         _seed_arg(args, seed)
 
         # референсы собираем заранее: без image первый станет источником
-        refs = []
+        refs = (_upload_image_input(images_batch, 4)
+                if images_batch is not None else [])
         for r in (reference_1, reference_2, reference_3, reference_4):
             if r is not None and len(refs) < 5:
                 refs += _upload_image_input(r, 5 - len(refs))
@@ -1638,6 +1450,7 @@ class SeedreamV5Pro:
                 "num_images": ("INT", {"default": 1, "min": 1, "max": 4}),
             },
             "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
                 "image_1": ("IMAGE",),
                 "image_2": ("IMAGE",),
                 "image_3": ("IMAGE",),
@@ -1654,11 +1467,12 @@ class SeedreamV5Pro:
     FUNCTION = "generate"
     CATEGORY = "fal/Seedream"
 
-    def generate(self, prompt, image_size, num_images, image_1=None, image_2=None,
+    def generate(self, prompt, image_size, num_images, images_batch=None, image_1=None, image_2=None,
                  image_3=None, image_4=None, custom_width=0, custom_height=0,
                  seed=-1, extra_image_urls=""):
         _require_deps()
-        urls = []
+        urls = (_upload_image_input(images_batch, 10)
+                if images_batch is not None else [])
         for img in (image_1, image_2, image_3, image_4):
             if img is not None and len(urls) < 10:
                 urls += _upload_image_input(img, 10 - len(urls))
@@ -1739,6 +1553,7 @@ class SeedreamV55:
                                "требует output_format = png"}),
             },
             "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
                 "image_1": ("IMAGE",),
                 "image_2": ("IMAGE",),
                 "image_3": ("IMAGE",),
@@ -1758,7 +1573,7 @@ class SeedreamV55:
     CATEGORY = "fal/Seedream"
 
     def generate(self, prompt, image_size, num_images, background="auto",
-                 image_1=None, image_2=None, image_3=None, image_4=None,
+                 images_batch=None, image_1=None, image_2=None, image_3=None, image_4=None,
                  custom_width=0, custom_height=0, output_format="png",
                  watermark=False, extra_image_urls=""):
         _require_deps()
@@ -1775,7 +1590,8 @@ class SeedreamV55:
                     f"Отношение сторон {custom_width}:{custom_height} вне лимитов "
                     f"Seedream 5.5: допустимо от 1:16 до 16:1.")
 
-        urls = []
+        urls = (_upload_image_input(images_batch, 10)
+                if images_batch is not None else [])
         for img in (image_1, image_2, image_3, image_4):
             if img is not None and len(urls) < 10:
                 urls += _upload_image_input(img, 10 - len(urls))
@@ -1933,6 +1749,7 @@ class QwenImage3:
                     "tooltip": "LLM-дораскрытие промпта на стороне Qwen"}),
             },
             "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
                 "image_1": ("IMAGE",),
                 "image_2": ("IMAGE",),
                 "image_3": ("IMAGE",),
@@ -1951,11 +1768,12 @@ class QwenImage3:
     CATEGORY = "fal/Qwen"
 
     def generate(self, prompt, image_size="square_hd", num_images=1,
-                 enable_prompt_expansion=False, image_1=None, image_2=None,
+                 enable_prompt_expansion=False, images_batch=None, image_1=None, image_2=None,
                  image_3=None, extra_image_urls="", negative_prompt="",
                  custom_width=0, custom_height=0, output_format="png", seed=-1):
         _require_deps()
-        urls = []
+        urls = (_upload_image_input(images_batch, 3)
+                if images_batch is not None else [])
         for img in (image_1, image_2, image_3):
             if img is not None and len(urls) < 3:
                 urls += _upload_image_input(img, 3 - len(urls))
@@ -2048,6 +1866,7 @@ class NanoBananaEdit:
                 "num_images": ("INT", {"default": 1, "min": 1, "max": 4}),
             },
             "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
                 "image_2": ("IMAGE",),
                 "image_3": ("IMAGE",),
                 "image_4": ("IMAGE",),
@@ -2069,11 +1888,12 @@ class NanoBananaEdit:
     CATEGORY = "fal/Nano Banana"
 
     def generate(self, image_1, prompt, model, resolution, aspect_ratio,
-                 num_images, image_2=None, image_3=None, image_4=None,
+                 num_images, images_batch=None, image_2=None, image_3=None, image_4=None,
                  system_prompt="", thinking_level="off", seed=-1,
                  extra_image_urls=""):
         _require_deps()
-        urls = []
+        urls = (_upload_image_input(images_batch, 14)
+                if images_batch is not None else [])
         for img in (image_1, image_2, image_3, image_4):
             if img is not None:
                 urls += _upload_image_input(img, 14 - len(urls))
@@ -2155,6 +1975,7 @@ class Fibo2Edit:
                                "из vgl (там нужен edit_instruction)"}),
             },
             "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
                 "image_2": ("IMAGE",),
                 "image_3": ("IMAGE",),
                 "image_4": ("IMAGE",),
@@ -2181,7 +2002,7 @@ class Fibo2Edit:
     FUNCTION = "edit"
     CATEGORY = "fal/Bria"
 
-    def edit(self, image_1, instruction, image_2=None, image_3=None,
+    def edit(self, image_1, instruction, images_batch=None, image_2=None, image_3=None,
              image_4=None, mask=None, vgl="", aspect_ratio="auto", seed=-1,
              extra_image_urls=""):
         import json
@@ -2203,7 +2024,8 @@ class Fibo2Edit:
         if mask is not None and (n_imgs > 1 or _split_media_refs(extra_image_urls)):
             raise RuntimeError("Маска работает только с одной картинкой")
 
-        urls = []
+        urls = (_upload_image_input(images_batch, 4)
+                if images_batch is not None else [])
         for img in images:
             urls += _upload_image_input(img, 4 - len(urls))
         urls += _resolve_media_list(extra_image_urls, 4 - len(urls))
@@ -2385,6 +2207,7 @@ class Flux31Image:
                     "tooltip": "auto при edit берётся из первого референса"}),
             },
             "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
                 "image_1": ("IMAGE",),
                 "image_2": ("IMAGE",),
                 "image_3": ("IMAGE",),
@@ -2409,14 +2232,15 @@ class Flux31Image:
     CATEGORY = "fal/FLUX"
 
     def generate(self, prompt, tier="standard", resolution="1k",
-                 aspect_ratio="auto", image_1=None, image_2=None,
+                 aspect_ratio="auto", images_batch=None, image_1=None, image_2=None,
                  image_3=None, image_4=None, extra_image_urls="",
                  bounding_boxes="", enable_prompt_expansion=False,
                  output_format="png", safety_tolerance=2):
         _require_deps()
         if not prompt.strip():
             raise RuntimeError("FLUX 3.1: нужен prompt — описание итоговой картинки.")
-        urls = []
+        urls = (_upload_image_input(images_batch, 10)
+                if images_batch is not None else [])
         for img in (image_1, image_2, image_3, image_4):
             if img is None:
                 continue
@@ -2845,6 +2669,7 @@ class Kling4Reference:
                 "aspect_ratio": (["auto"] + KLING4_ASPECTS, {"default": "16:9"}),
             },
             "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
                 "image_1": ("IMAGE",), "image_2": ("IMAGE",),
                 "image_3": ("IMAGE",), "image_4": ("IMAGE",),
                 "image_urls": ("STRING", {"default": "", "tooltip":
@@ -2874,7 +2699,7 @@ class Kling4Reference:
 
     def generate(self, prompt, tier="standard", task="reference", duration=5,
                  resolution="1080p", aspect_ratio="16:9",
-                 image_1=None, image_2=None, image_3=None, image_4=None,
+                 images_batch=None, image_1=None, image_2=None, image_3=None, image_4=None,
                  image_urls="", video_1=None, video_2=None, video_refs="",
                  source_video=None, start_image=None, end_image=None,
                  elements="", voice_ids="", keep_audio=False, hdr=False,
@@ -2914,7 +2739,8 @@ class Kling4Reference:
                 raise RuntimeError("keep_audio несовместимо с voice_ids — оставь что-то одно.")
 
         # картинки: сокеты + строки, start/end входят в лимит 10
-        img_urls = []
+        img_urls = (_upload_image_input(images_batch, 10)
+                if images_batch is not None else [])
         for img in (image_1, image_2, image_3, image_4):
             if img is not None and len(img_urls) < 10:
                 urls = _upload_image_input(img, 10 - len(img_urls))
@@ -3061,6 +2887,7 @@ class KlingImage4:
                                                "2–10 или auto; только для series"}),
             },
             "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
                 "image_1": ("IMAGE",), "image_2": ("IMAGE",),
                 "image_3": ("IMAGE",), "image_4": ("IMAGE",),
                 "image_urls": ("STRING", {"multiline": True, "default": ""}),
@@ -3076,12 +2903,13 @@ class KlingImage4:
 
     def generate(self, prompt, resolution="2K", aspect_ratio="auto",
                  result_type="single", num_images=1, series_amount="4",
-                 image_1=None, image_2=None, image_3=None, image_4=None,
+                 images_batch=None, image_1=None, image_2=None, image_3=None, image_4=None,
                  image_urls="", elements=""):
         _require_deps()
         if not (prompt or "").strip():
             raise RuntimeError("Kling Image 4.0: нужен prompt.")
-        urls = []
+        urls = (_upload_image_input(images_batch, 10)
+                if images_batch is not None else [])
         for img in (image_1, image_2, image_3, image_4):
             if img is not None and len(urls) < 10:
                 urls += _upload_image_input(img, 10 - len(urls))
@@ -3400,69 +3228,6 @@ def _loras_dir():
     return d
 
 
-class FluxLoraImage:
-    """FLUX.1 [dev] с пользовательскими LoRA. Без картинки — text-to-image,
-    с подключённой image — image-to-image."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        opt = {
-            "image": ("IMAGE",),
-            "strength": ("FLOAT", {"default": 0.85, "min": 0.0, "max": 1.0,
-                                   "step": 0.01,
-                                   "tooltip": "Сила для image-to-image"}),
-            "num_inference_steps": ("INT", {"default": 28, "min": 1, "max": 60}),
-            "guidance_scale": ("FLOAT", {"default": 3.5, "min": 0.0, "max": 20.0,
-                                         "step": 0.1}),
-            "custom_width": ("INT", {"default": 0, "min": 0, "max": 2048, "step": 32}),
-            "custom_height": ("INT", {"default": 0, "min": 0, "max": 2048, "step": 32}),
-            "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
-        }
-        opt.update(_lora_slot_inputs(3))
-        return {
-            "required": {
-                "prompt": ("STRING", {"multiline": True, "default": ""}),
-                "image_size": (IMG_SIZES, {"default": "landscape_16_9"}),
-                "num_images": ("INT", {"default": 1, "min": 1, "max": 4}),
-            },
-            "optional": opt,
-        }
-
-    RETURN_TYPES = ("IMAGE", "STRING")
-    RETURN_NAMES = ("images", "image_urls")
-    FUNCTION = "generate"
-    CATEGORY = "fal/LoRA"
-
-    def generate(self, prompt, image_size, num_images, image=None, strength=0.85,
-                 num_inference_steps=28, guidance_scale=3.5,
-                 custom_width=0, custom_height=0, seed=-1, **kw):
-        _require_deps()
-        loras = _build_loras(kw, 3)
-        args = {
-            "prompt": prompt,
-            "image_size": _img_size(image_size, custom_width, custom_height),
-            "num_images": num_images,
-            "num_inference_steps": num_inference_steps,
-            "guidance_scale": guidance_scale,
-            "output_format": "png",
-        }
-        if loras:
-            args["loras"] = loras
-        _seed_arg(args, seed)
-        if image is not None:
-            args["image_url"] = _upload_image_input(image, 1)[0]
-            args["strength"] = strength
-            endpoint = "fal-ai/flux-lora/image-to-image"
-        else:
-            endpoint = "fal-ai/flux-lora"
-        print(f"[fal {endpoint}] LoRA: {len(loras)} шт")
-        result = _run_request(endpoint, args, est_seconds=15 * num_images)
-        urls = [i["url"] for i in (result or {}).get("images", []) if i.get("url")]
-        if not urls:
-            raise RuntimeError(f"fal не вернул изображения: {result}")
-        return _download_images_as_tensor(urls), "\n".join(urls)
-
-
 class Flux2LoraImage:
     """FLUX.2 [dev] с пользовательскими LoRA. Без картинок — text-to-image;
     с подключёнными image_1..image_3 — edit (до 3 референсов).
@@ -3541,7 +3306,7 @@ class FluxLoraTrainer:
     """Обучение FLUX LoRA на fal из IMAGE-батча. fast — универсальный,
     portrait — под лица/людей. Кадры сохраняются в PNG, при наличии — капшны
     (по строке на кадр), зипуются и грузятся в fal. Готовая LoRA скачивается
-    в models/loras и сразу пригодна для ноды FLUX.1 LoRA.
+    в models/loras и сразу пригодна для ноды FLUX.2 LoRA.
     ВНИМАНИЕ: обучение платное и идёт несколько минут."""
 
     _TRAINERS = {
@@ -4016,79 +3781,172 @@ class QwenImageEditLora:
         return _download_images_as_tensor(out), "\n".join(out)
 
 
-class WanLoraVideo:
-    """Wan 2.2 A14B с пользовательскими LoRA. Без картинки — text-to-video,
-    с подключённой image — image-to-video. Цена ~$0.1/сек."""
+# ---------------------------------------------------------------------------
+# Wan 3.0 (Alibaba) — t2v, i2v и reference; звук в комплекте, без LoRA
+# ---------------------------------------------------------------------------
+
+WAN30_RES = ["1080p", "720p", "480p"]
+WAN30_ASPECTS = ["adaptive", "16:9", "4:3", "1:1", "3:4", "9:16"]
+# $ за секунду выхода — одинаково для t2v, i2v и reference
+_WAN30_RATE = {"480p": 0.05, "720p": 0.10, "1080p": 0.20}
+
+
+def _wan30_cost(resolution, secs, input_secs=0.0):
+    """С видео-референсами оплачивается и длительность входа."""
+    return _WAN30_RATE.get(resolution, 0.10) * (secs + input_secs)
+
+
+class Wan30Video:
+    """Wan 3.0 (Alibaba Tongyi) через fal — 2–30 секунд одним дублем, до 1080p,
+    со звуком. Режим выбирается по входам:
+
+    без медиа — text-to-video (prompt); с image — image-to-video плюс end_image
+    как последний кадр; с reference_1..4 / reference_urls / видео- и
+    аудио-референсами — reference-to-video (до 10 картинок, 5 видео и 5 аудио;
+    видео и аудио суммарно до 15 с каждый тип).
+
+    enable_thinking включает рассуждение перед генерацией и обязателен для
+    web_url (публичная страница) и file_url (документ). duration = 0 — умная
+    длительность: модель выбирает её сама по промпту и референсам.
+
+    Цена одинаковая во всех режимах: $0.05/0.10/0.20 за секунду
+    (480p/720p/1080p); с видео-референсами оплачивается и длительность входа.
+    LoRA у Wan 3.0 нет.
+    """
 
     @classmethod
     def INPUT_TYPES(cls):
-        opt = {
-            "image": ("IMAGE",),
-            "negative_prompt": ("STRING", {"multiline": True, "default": ""}),
-            "num_frames": ("INT", {"default": 81, "min": 17, "max": 161}),
-            "frames_per_second": ("INT", {"default": 16, "min": 4, "max": 60}),
-            "num_inference_steps": ("INT", {"default": 27, "min": 1, "max": 50}),
-            "guidance_scale": ("FLOAT", {"default": 3.5, "min": 0.0, "max": 20.0,
-                                         "step": 0.1}),
-            "lora_transformer": (["both", "high", "low"], {
-                "default": "both",
-                "tooltip": "К какому эксперту Wan 2.2 применять LoRA "
-                           "(high/low noise). both — безопаснее для готовых LoRA"}),
-            "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
-        }
-        opt.update(_lora_slot_inputs(3))
         return {
             "required": {
                 "prompt": ("STRING", {"multiline": True, "default": ""}),
-                "resolution": (["720p", "580p", "480p"], {"default": "720p"}),
-                "aspect_ratio": (["16:9", "9:16", "1:1"], {"default": "16:9"}),
+                "resolution": (WAN30_RES, {"default": "1080p"}),
+                "duration": ("INT", {"default": 5, "min": 0, "max": 30,
+                                     "tooltip": "0 = умная длительность: модель "
+                                                "выберет сама по промпту"}),
+                "aspect_ratio": (WAN30_ASPECTS, {"default": "adaptive"}),
+                "audio": ("BOOLEAN", {"default": True}),
             },
-            "optional": opt,
+            "optional": {
+                "image": ("IMAGE", {"tooltip": "первый кадр (image-to-video)"}),
+                "end_image": ("IMAGE", {"tooltip": "последний кадр; нужен image"}),
+                "reference_1": ("IMAGE",),
+                "reference_2": ("IMAGE",),
+                "reference_3": ("IMAGE",),
+                "reference_4": ("IMAGE",),
+                "reference_urls": ("STRING", {"multiline": True, "default": "",
+                                              "tooltip": "картинки-референсы: URL или путь"}),
+                "reference_video_1": ("VIDEO", {"tooltip":
+                                                "до 5 роликов, суммарно до 15 с; вход оплачивается"}),
+                "reference_video_urls": ("STRING", {"multiline": True, "default": ""}),
+                "reference_audio_1": ("AUDIO",),
+                "reference_audio_urls": ("STRING", {"multiline": True, "default": "",
+                                                    "tooltip": "аудио-референсы, суммарно до 15 с"}),
+                "web_url": ("STRING", {"default": "", "tooltip":
+                                       "публичная страница; требует enable_thinking"}),
+                "file_url": ("STRING", {"default": "", "tooltip":
+                                        "документ по URL; требует enable_thinking"}),
+                "enable_thinking": ("BOOLEAN", {"default": False}),
+                "enable_prompt_expansion": ("BOOLEAN", {"default": False}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
         }
 
-    RETURN_TYPES = RETURN_TYPES
-    RETURN_NAMES = RETURN_NAMES
+    RETURN_TYPES = RETURN_TYPES + ("STRING",)
+    RETURN_NAMES = RETURN_NAMES + ("actual_prompt",)
     FUNCTION = "generate"
-    CATEGORY = "fal/LoRA"
+    CATEGORY = "fal/Wan"
 
-    def generate(self, prompt, resolution, aspect_ratio, image=None,
-                 negative_prompt="", num_frames=81, frames_per_second=16,
-                 num_inference_steps=27, guidance_scale=3.5,
-                 lora_transformer="both", seed=-1, **kw):
+    def generate(self, prompt, resolution="1080p", duration=5,
+                 aspect_ratio="adaptive", audio=True, image=None, end_image=None,
+                 reference_1=None, reference_2=None, reference_3=None,
+                 reference_4=None, reference_urls="", reference_video_1=None,
+                 reference_video_urls="", reference_audio_1=None,
+                 reference_audio_urls="", web_url="", file_url="",
+                 enable_thinking=False, enable_prompt_expansion=False, seed=-1):
         _require_deps()
-        loras = _build_loras(kw, 3, extra={"transformer": lora_transformer})
+        img_refs = []
+        for r in (reference_1, reference_2, reference_3, reference_4):
+            if r is not None and len(img_refs) < 10:
+                img_refs += _upload_image_input(r, 10 - len(img_refs))
+        img_refs += _resolve_media_list(reference_urls, 10 - len(img_refs))
+
+        vid_refs, vid_secs = [], 0.0
+        if reference_video_1 is not None:
+            url, dur, _, _, _ = _upload_video_input_ex(
+                reference_video_1, label="видео-референс", min_duration=0.0)
+            vid_refs.append(url)
+            vid_secs += dur or 0.0
+        vid_refs += _resolve_media_list(reference_video_urls, 5 - len(vid_refs))
+        if vid_secs > 15.05:
+            raise RuntimeError(
+                f"Wan 3.0: видео-референсы суммарно {vid_secs:.1f} с - лимит 15 с.")
+
+        aud_refs = []
+        if reference_audio_1 is not None:
+            aud_refs.append(_upload_audio_input(reference_audio_1))
+        aud_refs += _resolve_media_list(reference_audio_urls, 5 - len(aud_refs))
+
+        if (web_url.strip() or file_url.strip()) and not enable_thinking:
+            raise RuntimeError(
+                "Wan 3.0: web_url и file_url работают только с enable_thinking = true.")
+        if end_image is not None and image is None:
+            raise RuntimeError("Wan 3.0: end_image работает только вместе с image.")
+
         args = {
             "prompt": prompt,
             "resolution": resolution,
-            "num_frames": num_frames,
-            "frames_per_second": frames_per_second,
-            "num_inference_steps": num_inference_steps,
-            "guidance_scale": guidance_scale,
+            "aspect_ratio": aspect_ratio,
+            "audio": bool(audio),
+            "enable_prompt_expansion": bool(enable_prompt_expansion),
+            "enable_thinking": bool(enable_thinking),
         }
-        if negative_prompt.strip():
-            args["negative_prompt"] = negative_prompt
-        if loras:
-            args["loras"] = loras
-        _seed_arg(args, seed)
+        if duration > 0:
+            args["duration"] = int(duration)
         if image is not None:
-            args["image_url"] = _upload_image_input(image, 1)[0]
-            endpoint = "fal-ai/wan/v2.2-a14b/image-to-video/lora"
+            args["start_image_url"] = _upload_image_input(image, 1)[0]
+            if end_image is not None:
+                args["end_image_url"] = _upload_image_input(end_image, 1)[0]
+
+        reference_mode = bool(img_refs or vid_refs or aud_refs
+                              or web_url.strip() or file_url.strip())
+        if reference_mode:
+            endpoint = "alibaba/wan-3.0/reference-to-video"
+            if img_refs:
+                args["reference_image_urls"] = img_refs
+            if vid_refs:
+                args["reference_video_urls"] = vid_refs
+            if aud_refs:
+                args["reference_audio_urls"] = aud_refs
+            if web_url.strip():
+                args["web_url"] = web_url.strip()
+            if file_url.strip():
+                args["file_url"] = file_url.strip()
+            if image is not None:
+                print("[fal wan-3.0] image и референсы вместе: в reference-режиме "
+                      "первый кадр не отправляется - референсы важнее")
+                args.pop("start_image_url", None)
+                args.pop("end_image_url", None)
+        elif image is not None:
+            endpoint = "alibaba/wan-3.0/image-to-video"
         else:
-            args["aspect_ratio"] = aspect_ratio
-            endpoint = "fal-ai/wan/v2.2-a14b/text-to-video/lora"
-        secs = num_frames / max(frames_per_second, 1)
-        print(f"[fal {endpoint}] LoRA: {len(loras)} шт, "
-              f"~{secs:.1f} с видео, ориентировочная стоимость ~${secs * 0.1:.2f}")
-        return _finish(_run_wan(endpoint, args), "wan_lora")
+            endpoint = "alibaba/wan-3.0/text-to-video"
+            if not prompt.strip():
+                raise RuntimeError("Wan 3.0: для text-to-video нужен prompt.")
 
-
-def _run_wan(endpoint, args):
-    est = args.get("num_frames", 81) / max(args.get("frames_per_second", 16), 1) * 20 + 30
-    result = _run_request(endpoint, args, est)
-    video = (result or {}).get("video") or {}
-    if not video.get("url"):
-        raise RuntimeError(f"fal не вернул видео: {result}")
-    return video["url"]
+        _seed_arg(args, seed)
+        secs = int(duration) if duration > 0 else 8  # для оценки при умной длительности
+        cost = _wan30_cost(resolution, secs, vid_secs)
+        tail = (f", вход {vid_secs:.1f} с" if vid_secs else "") +                (" (умная длительность)" if duration <= 0 else "")
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${cost:.2f} "
+              f"({secs} с, {resolution}{tail})")
+        result = _run_request(endpoint, args, est_seconds=secs * 6 + 90) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        if result.get("seed") is not None:
+            print(f"[fal {endpoint}] seed: {result['seed']}, "
+                  f"длительность: {result.get('duration')}")
+        return _finish(video["url"], "wan30") + (result.get("actual_prompt") or "",)
 
 
 # ---------------------------------------------------------------------------
@@ -6372,6 +6230,7 @@ class GPTImage25:
                 "num_images": ("INT", {"default": 1, "min": 1, "max": 4}),
             },
             "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
                 "image_1": ("IMAGE",),
                 "image_2": ("IMAGE",),
                 "image_3": ("IMAGE",),
@@ -6401,12 +6260,13 @@ class GPTImage25:
 
     def generate(self, prompt, model=_GPT25_MODELS[0],
                  image_size="landscape_4_3", quality="high", num_images=1,
-                 image_1=None, image_2=None, image_3=None, image_4=None,
+                 images_batch=None, image_1=None, image_2=None, image_3=None, image_4=None,
                  mask=None, custom_width=0, custom_height=0,
                  extra_image_urls="", background="auto",
                  output_format="png", output_compression=0):
         _require_deps()
-        urls = []
+        urls = (_upload_image_input(images_batch, _GPT25_MAX_IMAGES)
+                if images_batch is not None else [])
         for img in (image_1, image_2, image_3, image_4):
             if img is not None:
                 urls += _upload_image_input(img, _GPT25_MAX_IMAGES - len(urls))
@@ -6589,6 +6449,7 @@ class GPTImage26:
                 "num_images": ("INT", {"default": 1, "min": 1, "max": 10}),
             },
             "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
                 "image_1": ("IMAGE",),
                 "image_2": ("IMAGE",),
                 "image_3": ("IMAGE",),
@@ -6631,13 +6492,14 @@ class GPTImage26:
     def generate(self, prompt, model=_GPT25_MODELS[0],
                  image_size="landscape_4_3", quality="high",
                  reasoning_effort="high", num_images=1,
-                 image_1=None, image_2=None, image_3=None, image_4=None,
+                 images_batch=None, image_1=None, image_2=None, image_3=None, image_4=None,
                  mask=None, markup=None, markup_alpha=None,
                  custom_width=0, custom_height=0, extra_image_urls="",
                  background="auto", output_format="png", output_compression=0,
                  frame_count=9, frame_duration_ms=200, svg_model="gpt-6-astra"):
         _require_deps()
-        urls = []
+        urls = (_upload_image_input(images_batch, _GPT25_MAX_IMAGES)
+                if images_batch is not None else [])
         for img in (image_1, image_2, image_3, image_4):
             if img is not None:
                 urls += _upload_image_input(img, _GPT25_MAX_IMAGES - len(urls))
@@ -6750,6 +6612,7 @@ class MAIImage27:
                 "background": (["opaque", "transparent"], {"default": "opaque"}),
             },
             "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
                 "image_1": ("IMAGE",),
                 "image_2": ("IMAGE",),
                 "image_3": ("IMAGE",),
@@ -6768,7 +6631,7 @@ class MAIImage27:
 
     def generate(self, prompt, tier="standard", resolution="1K",
                  image_size="square_hd", background="opaque",
-                 image_1=None, image_2=None, image_3=None, image_4=None,
+                 images_batch=None, image_1=None, image_2=None, image_3=None, image_4=None,
                  extra_image_urls="", custom_width=0, custom_height=0,
                  output_format="png"):
         _require_deps()
@@ -6781,7 +6644,8 @@ class MAIImage27:
             if custom_width * custom_height > 4194304:
                 raise RuntimeError(
                     "MAI-Image-2.7: сумма пикселей больше 4 194 304 (2048x2048).")
-        urls = []
+        urls = (_upload_image_input(images_batch, 5)
+                if images_batch is not None else [])
         for img in (image_1, image_2, image_3, image_4):
             if img is not None and len(urls) < 5:
                 urls += _upload_image_input(img, 5 - len(urls))
@@ -6849,7 +6713,8 @@ class MinimaxH3Image:
     @classmethod
     def INPUT_TYPES(cls):
         opt = {
-            "image_1": ("IMAGE",), "image_2": ("IMAGE",),
+            "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс; удобно для Load Image с очередью"}),
+                "image_1": ("IMAGE",), "image_2": ("IMAGE",),
             "image_3": ("IMAGE",), "image_4": ("IMAGE",),
             "extra_image_urls": ("STRING", {"multiline": True, "default": ""}),
             "custom_width": ("INT", {"default": 0, "min": 0, "max": 7745, "step": 8}),
@@ -6877,7 +6742,7 @@ class MinimaxH3Image:
     CATEGORY = "fal/MiniMax"
 
     def generate(self, prompt, tier="standard", image_size="auto", num_images=1,
-                 enable_prompt_expansion=False, image_1=None, image_2=None,
+                 enable_prompt_expansion=False, images_batch=None, image_1=None, image_2=None,
                  image_3=None, image_4=None, extra_image_urls="",
                  custom_width=0, custom_height=0, output_format="png", **kw):
         _require_deps()
@@ -6897,7 +6762,8 @@ class MinimaxH3Image:
             px = 2048 * 2048 if image_size == "auto" \
                 else _PRESET_PX.get(image_size, 1024 * 1024)
 
-        urls = []
+        urls = (_upload_image_input(images_batch, 16)
+                if images_batch is not None else [])
         for img in (image_1, image_2, image_3, image_4):
             if img is None:
                 continue
@@ -7836,8 +7702,6 @@ NODE_CLASS_MAPPINGS = {
     "Seedance2TextToVideo_fal": Seedance2TextToVideo,
     "Seedance2ImageToVideo_fal": Seedance2ImageToVideo,
     "Seedance2ReferenceToVideo_fal": Seedance2ReferenceToVideo,
-    "Seedance15ProTextToVideo_fal": Seedance15ProTextToVideo,
-    "Seedance15ProImageToVideo_fal": Seedance15ProImageToVideo,
     "Seedance25Video_fal": Seedance25Video,
     "Seedance25Reference_fal": Seedance25Reference,
     "Seedance25DraftComplete_fal": Seedance25DraftComplete,
@@ -7869,16 +7733,14 @@ NODE_CLASS_MAPPINGS = {
     "QwenImage3_fal": QwenImage3,
     "SeedreamV5Pro_fal": SeedreamV5Pro,
     "SeedreamV55_fal": SeedreamV55,
-    "IdeogramImage_fal": IdeogramImage,
     "Ideogram46_fal": Ideogram46,
     "MAIImage27_fal": MAIImage27,
     "MinimaxH3Image_fal": MinimaxH3Image,
-    "FluxLoraImage_fal": FluxLoraImage,
     "Flux2LoraImage_fal": Flux2LoraImage,
     "FluxLoraTrainer_fal": FluxLoraTrainer,
     "MinimaxH3LoraTrainer_fal": MinimaxH3LoraTrainer,
     "QwenImageEditLora_fal": QwenImageEditLora,
-    "WanLoraVideo_fal": WanLoraVideo,
+    "Wan30Video_fal": Wan30Video,
     "LTX23Video_fal": LTX23Video,
     "LTX23ExtendVideo_fal": LTX23ExtendVideo,
     "LTX23Reframe_fal": LTX23Reframe,
@@ -7898,8 +7760,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "Seedance2TextToVideo_fal": "Seedance 2.0 Text-to-Video (fal)",
     "Seedance2ImageToVideo_fal": "Seedance 2.0 Image-to-Video (fal)",
     "Seedance2ReferenceToVideo_fal": "Seedance 2.0 Reference-to-Video (fal)",
-    "Seedance15ProTextToVideo_fal": "Seedance 1.5 Pro Text-to-Video (fal)",
-    "Seedance15ProImageToVideo_fal": "Seedance 1.5 Pro Image-to-Video (fal)",
     "Seedance25Video_fal": "Seedance 2.5 Video (fal)",
     "Seedance25Reference_fal": "Seedance 2.5 Reference-to-Video (fal)",
     "Seedance25DraftComplete_fal": "Seedance 2.5 Draft Complete (fal)",
@@ -7931,16 +7791,14 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "QwenImage3_fal": "Qwen Image 3 (fal)",
     "SeedreamV5Pro_fal": "Seedream 5.0 Pro (fal)",
     "SeedreamV55_fal": "Seedream 5.5 (fal)",
-    "IdeogramImage_fal": "Ideogram V4 / V3 Edit (fal)",
     "Ideogram46_fal": "Ideogram 4.6 (fal)",
     "MAIImage27_fal": "MAI-Image-2.7 / Flash (fal)",
     "MinimaxH3Image_fal": "MiniMax H3 Image (fal)",
-    "FluxLoraImage_fal": "FLUX.1 LoRA (fal)",
     "Flux2LoraImage_fal": "FLUX.2 LoRA (fal)",
     "FluxLoraTrainer_fal": "FLUX LoRA Trainer (fal)",
     "MinimaxH3LoraTrainer_fal": "MiniMax H3 LoRA Trainer (fal)",
     "QwenImageEditLora_fal": "Qwen-Image Edit LoRA (fal)",
-    "WanLoraVideo_fal": "Wan 2.2 LoRA Video (fal)",
+    "Wan30Video_fal": "Wan 3.0 Video (fal)",
     "LTX23Video_fal": "LTX-2.3 Video LoRA (fal)",
     "LTX23ExtendVideo_fal": "LTX-2.3 Extend Video (fal)",
     "LTX23Reframe_fal": "LTX-2.3 Reframe (fal)",
