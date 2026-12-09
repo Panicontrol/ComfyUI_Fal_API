@@ -468,8 +468,7 @@ def _run_request(endpoint, arguments, est_seconds=120):
                      "серверов fal токена нет — они получают 403. Скачай "
                      ".safetensors вручную, положи в ComfyUI/models/loras и "
                      "выбери его в слоте lora_N — нода зальёт файл в fal сама. "
-                     "Если файл тяжелее 1 ГБ, прогони его через ноду "
-                     "LoRA Convert (fp16 / меньший ранг).")
+                     "Если файл тяжелее 1 ГБ, используй версию меньшего размера (fp16 / меньший ранг).")
         return text
 
     def _is_transient(exc):
@@ -3285,7 +3284,7 @@ def _check_lora_url(url):
             f"Что делать: открой страницу модели, прими условия, скачай "
             f".safetensors вручную и положи в ComfyUI/models/loras — затем выбери "
             f"его в слоте lora_N (нода сама зальёт файл в fal storage). Если файл "
-            f"тяжелее 1 ГБ, сначала прогони его через ноду LoRA Convert.")
+            f"тяжелее 1 ГБ, используй версию меньшего размера.")
     if code == 404:
         raise RuntimeError(f"LoRA по ссылке не найдена (HTTP 404):\n  {url}")
     if ctype.startswith("text/html"):
@@ -3389,139 +3388,18 @@ def _preset_px(preset, cw, ch):
     return _PRESET_PX.get(preset, 1024 * 1024)
 
 
-class LoraConvert:
-    """Локальный конвертер LoRA (без fal): кастует веса в fp16/bf16 и по желанию
-    снижает ранг через SVD, чтобы уложиться в лимит fal (1 ГБ). Поддерживает
-    kohya (lora_down/lora_up/alpha) и PEFT (lora_A/lora_B, adapter_model.safetensors).
-    Результат сохраняется в models/loras; путь можно скормить в lora_*_url."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "lora": (_lora_choices(), {"default": "none"}),
-                "dtype": (["fp16", "bf16"], {"default": "fp16"}),
-                "target_rank": ("INT", {
-                    "default": 0, "min": 0, "max": 320,
-                    "tooltip": "0 = не трогать ранг (только fp16). "
-                               ">0 = снизить ранг линейных слоёв через SVD"}),
-            },
-            "optional": {
-                "lora_path": ("STRING", {
-                    "default": "",
-                    "tooltip": "Путь к .safetensors; перекрывает выбор из списка"}),
-                "output_name": ("STRING", {
-                    "default": "",
-                    "tooltip": "Имя результата без пути; пусто = авто"}),
-            },
-        }
-
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("lora_path",)
-    FUNCTION = "convert"
-    CATEGORY = "fal/LoRA"
-    OUTPUT_NODE = True
-
-    # (down_suffix, up_suffix, alpha_suffix|None)
-    _PAIRS = [(".lora_down.weight", ".lora_up.weight", ".alpha"),
-              (".lora_A.weight", ".lora_B.weight", None)]
-
-    def _reduce(self, down, up, target_rank):
-        import torch
-        if down.dim() != 2 or up.dim() != 2:
-            return down, up, down.shape[0], False  # conv/4D — не трогаем
-        r = down.shape[0]
-        if target_rank <= 0 or target_rank >= r:
-            return down, up, r, False
-        M = up.float() @ down.float()                 # [out, in]
-        U, S, Vh = torch.linalg.svd(M, full_matrices=False)
-        r2 = min(target_rank, S.shape[0])
-        s = torch.sqrt(S[:r2])
-        up2 = (U[:, :r2] * s.unsqueeze(0))            # [out, r2]
-        down2 = (s.unsqueeze(1) * Vh[:r2, :])         # [r2, in]
-        return down2, up2, r2, True
-
-    def convert(self, lora, dtype, target_rank, lora_path="", output_name=""):
-        import torch
-        from safetensors.torch import load_file, save_file
-
-        src = lora_path.strip()
-        if not src:
-            if not lora or lora == "none":
-                raise RuntimeError("Не выбрана LoRA: укажи файл в списке или lora_path")
-            import folder_paths
-            src = folder_paths.get_full_path("loras", lora) or lora
-        if not os.path.isfile(src):
-            raise RuntimeError(f"Файл LoRA не найден: {src}")
-
-        state = load_file(src)
-        keys = set(state.keys())
-        td = torch.float16 if dtype == "fp16" else torch.bfloat16
-        reduced_pairs = 0
-
-        if target_rank > 0:
-            for down_sfx, up_sfx, alpha_sfx in self._PAIRS:
-                for k in list(keys):
-                    if not k.endswith(down_sfx):
-                        continue
-                    prefix = k[: -len(down_sfx)]
-                    up_key = prefix + up_sfx
-                    if up_key not in state:
-                        continue
-                    old_r = int(state[k].shape[0])  # до замены!
-                    down2, up2, r2, changed = self._reduce(
-                        state[k], state[up_key], target_rank)
-                    if not changed:
-                        continue
-                    state[k] = down2
-                    state[up_key] = up2
-                    reduced_pairs += 1
-                    # kohya: alpha/rank должен остаться прежним
-                    if alpha_sfx:
-                        ak = prefix + alpha_sfx
-                        if ak in state:
-                            state[ak] = (state[ak].float() * r2 / old_r)
-
-        # каст всех float-тензоров в целевой тип
-        for k in list(state.keys()):
-            if state[k].is_floating_point():
-                state[k] = state[k].to(td).contiguous()
-
-        loras_dir = self._loras_dir()
-        base = os.path.splitext(os.path.basename(src))[0]
-        if output_name.strip():
-            out_name = output_name.strip()
-            if not out_name.endswith(".safetensors"):
-                out_name += ".safetensors"
-        else:
-            tag = f"_{dtype}" + (f"_rank{target_rank}" if reduced_pairs else "")
-            out_name = f"{base}{tag}.safetensors"
-        out_path = os.path.join(loras_dir, out_name)
-        save_file(state, out_path)
-
-        new_size = os.path.getsize(out_path)
-        old_size = os.path.getsize(src)
-        print(f"[LoRA convert] {os.path.basename(src)} "
-              f"{old_size/1024**2:.0f} МБ -> {out_name} {new_size/1024**2:.0f} МБ "
-              f"({dtype}, слоёв со сниженным рангом: {reduced_pairs})")
-        if new_size > _FAL_LORA_LIMIT:
-            print(f"[LoRA convert] ВНИМАНИЕ: результат всё ещё > 1 ГБ — "
-                  f"снизь target_rank (например 32–64)")
-        return (out_path,)
-
-    @staticmethod
-    def _loras_dir():
-        try:
-            import folder_paths
-            dirs = folder_paths.get_folder_paths("loras")
-            if dirs:
-                os.makedirs(dirs[0], exist_ok=True)
-                return dirs[0]
-        except Exception:
-            pass
-        d = os.path.join(tempfile.gettempdir(), "loras_out")
-        os.makedirs(d, exist_ok=True)
-        return d
+def _loras_dir():
+    try:
+        import folder_paths
+        dirs = folder_paths.get_folder_paths("loras")
+        if dirs:
+            os.makedirs(dirs[0], exist_ok=True)
+            return dirs[0]
+    except Exception:
+        pass
+    d = os.path.join(tempfile.gettempdir(), "loras_out")
+    os.makedirs(d, exist_ok=True)
+    return d
 
 
 class FluxLoraImage:
@@ -3787,7 +3665,7 @@ class FluxLoraTrainer:
             base = output_name.strip() or (trigger.strip() or "flux") + f"_{trainer}"
             if not base.endswith(".safetensors"):
                 base += ".safetensors"
-            loras_dir = LoraConvert._loras_dir()
+            loras_dir = _loras_dir()
             local_path = os.path.join(loras_dir, base)
             data = _download_bytes(lora_url)
             with open(local_path, "wb") as f:
@@ -4053,7 +3931,7 @@ class MinimaxH3LoraTrainer:
             base = re.sub(r'[\\/:*?"<>|\s]+', "_", base)
             if base.endswith(".safetensors"):
                 base = base[:-len(".safetensors")]
-            loras_dir = LoraConvert._loras_dir()
+            loras_dir = _loras_dir()
             local_path = os.path.join(loras_dir, base + ".safetensors")
             i = 2
             while os.path.exists(local_path):  # платную LoRA не перезаписываем
@@ -8187,179 +8065,8 @@ class TopazSDRtoHDR:
         print(f"[fal] HDR-мастер: {res[2]}\n"
               f"      превью в ComfyUI будет тусклым и 8-битным — это нормально. "
               f"В Resolve/Nuke интерпретируй файл как Rec.2100 PQ (если теги не "
-              f"указывают иное). PNG Sequence с bit_depth=16 сохранит "
-              f"PQ-сигнал без потерь, но это закодированный сигнал, не линейный свет")
+              f"указывают иное).")
         return res
-
-
-# ---------------------------------------------------------------------------
-# Утилита: видеофайл -> PNG-секвенция с сохранением битности (до 16 бит)
-# ---------------------------------------------------------------------------
-
-def _swscale_colorspace(frame):
-    """Матрица YUV->RGB для кадра: по тегу потока, а без тега — по
-    стандарту (HD и выше — BT.709, SD — BT.601), как делают плееры."""
-    from av.video.reformatter import Colorspace
-    tag = getattr(frame, "colorspace", None)    # AVColorSpace
-    if tag == 1:
-        return Colorspace.ITU709
-    if tag in (5, 6):
-        return Colorspace.ITU601
-    if tag in (9, 10):
-        return Colorspace.BT2020
-    return Colorspace.ITU709 if frame.height >= 720 else Colorspace.ITU601
-
-
-def _next_free_dir(base, prefix):
-    """ComfyUI/output/<prefix>_0001, _0002 … — прошлые прогоны не затираются."""
-    i = 1
-    while True:
-        d = os.path.join(base, f"{prefix}_{i:04d}")
-        if not os.path.exists(d):
-            return d
-        i += 1
-
-
-def _write_png_sequence(src, out_dir, prefix, bits, start, progress=None,
-                        check_interrupt=None):
-    """Декодирует src и пишет PNG по кадру. bits: 8 или 16.
-    Возвращает (число кадров, (ширина, высота), имя матрицы цвета)."""
-    import av
-    fmt = "rgb48be" if bits == 16 else "rgb24"       # то, что умеет PNG-энкодер
-    os.makedirs(out_dir, exist_ok=True)
-    enc, n, size, cs_name = None, 0, None, None
-    with av.open(src) as c:
-        stream = c.streams.video[0]
-        stream.thread_type = "AUTO"
-        for frame in c.decode(stream):
-            if check_interrupt:
-                check_interrupt()
-            cs = _swscale_colorspace(frame)
-            cs_name = cs_name or {1: "BT.709", 5: "BT.601", 9: "BT.2020"}.get(
-                int(cs), str(cs))
-            rgb = frame.reformat(format=fmt, src_colorspace=cs)
-            if enc is None:
-                enc = av.CodecContext.create("png", "w")
-                enc.width, enc.height, enc.pix_fmt = rgb.width, rgb.height, fmt
-                enc.time_base = stream.time_base or __import__("fractions").Fraction(1, 24)
-                size = (rgb.width, rgb.height)
-            rgb.pts = n
-            path = os.path.join(out_dir, f"{prefix}_{start + n:05d}.png")
-            data = b"".join(bytes(p) for p in enc.encode(rgb))
-            with open(path, "wb") as f:
-                f.write(data)
-            n += 1
-            if progress:
-                progress(n)
-    return n, size, cs_name
-
-
-class SaveVideoPNGSequence:
-    """Сохраняет видеофайл PNG-секвенцией — автоматически на каждом прогоне
-    графа. Подключи ко входу local_path одноимённый выход любой нашей
-    видео-ноды (ByteDance, Topaz, FLUX, Seedance, H3 …).
-
-    Главное отличие от связки Get Video Components → Save Image: кадры
-    читаются прямо из скачанного файла, минуя внутренний 8-битный тип IMAGE,
-    поэтому 10- и 12-битный результат ByteDance уходит в 16-битный PNG без
-    потери точности. bit_depth = auto сам выбирает 16 бит для источников
-    глубже восьми и 8 бит для обычных.
-
-    Матрица цвета берётся из тега потока, а без тега — BT.709 для HD и выше.
-    Каждый прогон пишет в новую папку prefix_0001, prefix_0002 …, так что
-    прошлые результаты не затираются."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "local_path": ("STRING", {
-                    "default": "",
-                    "tooltip": "подключи сюда выход local_path видео-ноды"}),
-                "prefix": ("STRING", {"default": "frame"}),
-                "bit_depth": (["auto", "16", "8"], {
-                    "default": "auto",
-                    "tooltip": "auto — 16 бит, если в исходнике больше 8, иначе 8"}),
-                "start_number": ("INT", {
-                    "default": 0, "min": 0, "max": 9999999,
-                    "tooltip": "номер первого кадра; в VFX часто 1001"}),
-            },
-            "optional": {
-                "output_dir": ("STRING", {
-                    "default": "",
-                    "tooltip": "пусто — ComfyUI/output/<prefix>_NNNN; иначе "
-                               "кадры лягут прямо в эту папку"}),
-            },
-        }
-
-    RETURN_TYPES = ("STRING", "INT")
-    RETURN_NAMES = ("folder", "frame_count")
-    FUNCTION = "save"
-    CATEGORY = "fal/Utils"
-    OUTPUT_NODE = True
-
-    def save(self, local_path, prefix="frame", bit_depth="auto",
-             start_number=0, output_dir=""):
-        src = (local_path or "").strip().strip('"')
-        if not src or not os.path.isfile(src):
-            raise RuntimeError(
-                f"Видеофайл не найден: «{src}». Подключи ко входу local_path "
-                f"выход local_path видео-ноды.")
-        prefix = re.sub(r'[\\/:*?"<>|]+', "_", prefix.strip() or "frame")
-
-        info = _probe_codec_info(src)
-        src_bits = _bits_from_pix_fmt(info[2]) if info else 8
-        bits = (16 if src_bits > 8 else 8) if bit_depth == "auto" else int(bit_depth)
-        if bits == 8 and src_bits > 8:
-            print(f"[fal] ВНИМАНИЕ: исходник {src_bits}-битный, а сохраняю в 8 бит "
-                  f"— лишние биты будут потеряны. Для мастера ставь 16 или auto")
-
-        if output_dir.strip():
-            out_dir = output_dir.strip().strip('"')
-        else:
-            base = (folder_paths.get_output_directory() if folder_paths
-                    else tempfile.gettempdir())
-            out_dir = _next_free_dir(base, prefix)
-
-        dur, w, h = _probe_video_info(src)
-        fps = _probe_video_fps(src)
-        est = int(round((dur or 0) * (fps or 0))) or None
-        if est and w and h:
-            raw_gb = est * w * h * 3 * (2 if bits == 16 else 1) / 1024 ** 3
-            print(f"[fal] PNG-секвенция: ~{est} кадров {w}x{h}, {bits} бит -> "
-                  f"{out_dir}\n      без сжатия это ~{raw_gb:.1f} ГБ, PNG обычно "
-                  f"ужимает в 1.5–3 раза — проверь место на диске")
-
-        pbar = None
-        try:
-            from comfy.utils import ProgressBar
-            pbar = ProgressBar(est or 100)
-        except Exception:
-            pass
-        try:
-            import comfy.model_management as mm
-            check = mm.throw_exception_if_processing_interrupted
-        except Exception:
-            check = None
-
-        def progress(n):
-            if pbar is not None:
-                pbar.update_absolute(min(n, est or n), est or n)
-
-        try:
-            n, size, cs_name = _write_png_sequence(
-                src, out_dir, prefix, bits, int(start_number), progress, check)
-        except ImportError:
-            raise RuntimeError("Для сохранения секвенции нужен PyAV (пакет av) — "
-                               "он ставится вместе с ComfyUI; проверь окружение.")
-        if n == 0:
-            raise RuntimeError(f"В файле не нашлось ни одного кадра: {src}")
-        last = int(start_number) + n - 1
-        print(f"[fal] сохранено {n} кадров {size[0]}x{size[1]}, {bits} бит PNG, "
-              f"матрица {cs_name}: {prefix}_{int(start_number):05d}.png … "
-              f"{prefix}_{last:05d}.png\n      папка: {out_dir}")
-        return {"ui": {"text": [f"{n} кадров, {bits} бит → {out_dir}"]},
-                "result": (out_dir, n)}
 
 
 NODE_CLASS_MAPPINGS = {
@@ -8386,7 +8093,6 @@ NODE_CLASS_MAPPINGS = {
     "TopazFrameInterpolation_fal": TopazFrameInterpolation,
     "FrameInterpolationFILM_fal": FrameInterpolationFILM,
     "TopazSDRtoHDR_fal": TopazSDRtoHDR,
-    "SaveVideoPNGSequence_fal": SaveVideoPNGSequence,
     "KlingVideo_fal": KlingVideo,
     "Kling4Video_fal": Kling4Video,
     "Kling4Reference_fal": Kling4Reference,
@@ -8412,7 +8118,6 @@ NODE_CLASS_MAPPINGS = {
     "MinimaxH3LoraTrainer_fal": MinimaxH3LoraTrainer,
     "QwenImageEditLora_fal": QwenImageEditLora,
     "WanLoraVideo_fal": WanLoraVideo,
-    "LoraConvert_fal": LoraConvert,
     "LTX23Video_fal": LTX23Video,
     "LTX23ExtendVideo_fal": LTX23ExtendVideo,
     "LTX23Reframe_fal": LTX23Reframe,
@@ -8453,7 +8158,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "TopazFrameInterpolation_fal": "Topaz Frame Interpolation / Apollo, Chronos, Aion (fal)",
     "FrameInterpolationFILM_fal": "Frame Interpolation FILM / RIFE (fal)",
     "TopazSDRtoHDR_fal": "Topaz SDR to HDR / Hyperion 2.5 (fal)",
-    "SaveVideoPNGSequence_fal": "Save Video as PNG Sequence (16-bit)",
     "KlingVideo_fal": "Kling Video (fal)",
     "Kling4Video_fal": "Kling 4.0 Video (fal)",
     "Kling4Reference_fal": "Kling 4.0 Reference-to-Video (fal)",
@@ -8479,7 +8183,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MinimaxH3LoraTrainer_fal": "MiniMax H3 LoRA Trainer (fal)",
     "QwenImageEditLora_fal": "Qwen-Image Edit LoRA (fal)",
     "WanLoraVideo_fal": "Wan 2.2 LoRA Video (fal)",
-    "LoraConvert_fal": "LoRA Convert fp16 / уменьшить ранг",
     "LTX23Video_fal": "LTX-2.3 Video LoRA (fal)",
     "LTX23ExtendVideo_fal": "LTX-2.3 Extend Video (fal)",
     "LTX23Reframe_fal": "LTX-2.3 Reframe (fal)",
