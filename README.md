@@ -1,6 +1,6 @@
 # ComfyUI Fal API
 
-Кастомные ноды ComfyUI для [fal.ai](https://fal.ai) — 62 узла поверх облачных моделей:
+Кастомные ноды ComfyUI для [fal.ai](https://fal.ai) — 59 узлов поверх облачных моделей:
 видео (Seedance, LTX-2.3, MiniMax H3, Kling 4.0, Wan), картинки (FLUX, GPT Image,
 Qwen, Seedream, Ideogram, Nano Banana, Kling Image, MAI-Image, H3 Image),
 апскейл и реставрация, сегментация, обучение LoRA. Локальная видеокарта не нужна — всё считается на стороне fal.
@@ -65,8 +65,7 @@ FAL_KEY = ваш-ключ
 | MiniMax H3 Max Extend | `minimax/h3-max{,-turbo}/extend-video` | Продолжение ролика по промпту на 0.71–15 с, с аудио-референсами; весь ролик или только новое. Max $0.05–0.32/с, Turbo вдвое дешевле |
 | MiniMax H3 Max Insert Scene | `minimax/h3-max/insert-video` | Вставка новой сцены 5–13 с между `start_time` и `resume_time` исходника, по промпту и референсам. $0.05–0.06/с |
 | MiniMax H3 Max 3D-to-Video | `minimax/h3-max/3d-to-video` | Рендер из Blender / превиз → реалистичное видео: камера и тайминг из ролика, вид из референсов. $0.05–0.16/с |
-| MiniMax H3 Max Styles | `minimax/h3-max/styles/*` | Видео в готовом стиле: hand-drawn, retro-toon-70s, low-poly, 16bit-pixel, vhs. 768p, $0.08/с |
-| Kling Video | `fal-ai/kling-video/<версия>/<тир>/*-to-video` | 2.6 Pro и 2.1 master / pro / standard |
+| Kling Video | `fal-ai/kling-video/<версия>/<тир>/*-to-video` | 2.6 Pro (только image-to-video, со звуком) и 2.1 master (t2v + i2v). Режимы 2.1 pro / standard удалены: их text-to-video снят с fal |
 | Kling 4.0 Video | `kling/v4/{text,image}-to-video` (+`flash`) | 3–30 с, 720p/1080p/4K, 10-битный HDR, первый/последний кадр, до 8 ключевых кадров, многосценный `multi_prompt`; flash — 720p, 3–20 с, $0.094/с |
 | Kling 4.0 Reference-to-Video | `kling/v4/reference-to-video` (+`flash`), `kling/v4/flash/video-to-video` | До 10 картинок + 5 видео + 7 элементов (персонажи с видами/видео/голосом); `task: editing` на flash — правка исходного ролика; `keep_audio` |
 | Wan 2.2 LoRA Video | `fal-ai/wan/v2.2-a14b/*/lora` | t2v / i2v с пользовательскими LoRA |
@@ -104,8 +103,6 @@ FAL_KEY = ваш-ключ
 | ByteDance Video Upscale | `fal-ai/bytedance-upscaler/upscale/video` | До 8K, вывод в 10 и 12 бит, пресеты aigc / old_film / ugc |
 | Topaz Video Upscale (старый эндпоинт) | `fal-ai/topaz/upscale/video` | Единый эндпоинт прошлого поколения, оставлен для совместимости |
 | FLUX Video Upscale | `blackforestlabs/flux-video-upscale` | FLUX 3, режимы precise / creative, вход до 20 с |
-| FLUX Vision Upscaler | `fal-ai/flux-vision-upscaler` | До 4x по подписи от VLM, отдаёт подпись выходом |
-| LucidFlux Restore / Upscale | `fal-ai/lucidflux` | Реставрация битых и мыльных кадров |
 
 ### Интерполяция кадров и HDR
 
@@ -298,7 +295,6 @@ LoRA скачивается в `models/loras`, существующий файл
 файл уже скачан в `output`. Картиночные отдают `images` и `image_urls` (единые имена
 во всех нодах, включая Fibo 2.0). У части нод есть дополнительные выходы: `seed` и
 `draft_id` у Seedance 2.5, `expanded_prompt` у H3 Max, `actual_prompt` у H3 Image,
-`caption` у FLUX Vision Upscaler, `vgl` у Fibo 2.0, `alpha` у нод с прозрачным фоном
 (GPT Image 2.5/2.6, Seedream 5.5, Ideogram 4.6, MAI-Image-2.7).
 
 **Референсы: слоты и лимит.** У картиночных нод 3–4 сокета `image_N` — это лишь

@@ -2465,8 +2465,6 @@ class Flux31Image:
 KLING_MODELS = {
     "2.6 pro": ("v2.6", "pro", False, True),
     "2.1 master": ("v2.1", "master", True, False),
-    "2.1 pro": ("v2.1", "pro", True, False),
-    "2.1 standard": ("v2.1", "standard", True, False),
 }
 
 
@@ -2523,7 +2521,7 @@ class KlingVideo:
             if not t2v_ok:
                 raise RuntimeError(
                     f"Kling {model} работает только в image-to-video — подключи "
-                    f"image. Для text-to-video выбери 2.1 master/pro/standard.")
+                    f"image. Для text-to-video подойдёт 2.1 master.")
             args["aspect_ratio"] = aspect_ratio
             endpoint = f"fal-ai/kling-video/{ver}/{tier}/text-to-video"
 
@@ -5791,62 +5789,6 @@ class MinimaxH3Max3DToVideo:
         return _h3max_finish(result, "minimax_h3max_3d", endpoint)
 
 
-H3MAX_STYLES = ["hand-drawn", "retro-toon-70s", "low-poly", "16bit-pixel", "vhs"]
-
-
-class MinimaxH3MaxStyles:
-    """MiniMax H3 Max Styles — видео 768p со звуком в готовом стиле:
-    hand-drawn (карандашная анимация), retro-toon-70s (рисованная анимация
-    70-х), low-poly (ретро 3D), 16bit-pixel (пиксель-арт), vhs (кассета;
-    сила износа — damage_level). Стиль добавляется к промпту сам.
-    С image — генерация от первого кадра в пропорциях картинки; лучше всего
-    картинка в том же стиле. Цена $0.08/с."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "prompt": ("STRING", {
-                    "multiline": True, "default": "",
-                    "tooltip": "сцена, действие, камера и звук; стиль не нужен"}),
-                "style": (H3MAX_STYLES, {"default": "hand-drawn"}),
-                "duration": ("INT", {"default": 5, "min": 5, "max": 15}),
-                "aspect_ratio": (["16:9", "21:9", "4:3", "1:1", "3:4", "9:16"], {
-                    "default": "16:9",
-                    "tooltip": "игнорируется, если подключена image"}),
-            },
-            "optional": {
-                "image": ("IMAGE", {"tooltip": "первый кадр"}),
-                "damage_level": (["medium", "light", "heavy"], {
-                    "default": "medium", "tooltip": "только для vhs"}),
-                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
-            },
-        }
-
-    RETURN_TYPES = _H3MAX_RETURN_TYPES
-    RETURN_NAMES = _H3MAX_RETURN_NAMES
-    FUNCTION = "generate"
-    CATEGORY = "fal/MiniMax"
-
-    def generate(self, prompt, style="hand-drawn", duration=5, aspect_ratio="16:9",
-                 image=None, damage_level="medium", seed=-1):
-        _require_deps()
-        if not prompt.strip():
-            raise RuntimeError("Нужен prompt")
-        endpoint = f"minimax/h3-max/styles/{style}"
-        args = {"prompt": prompt, "duration": int(duration)}
-        if image is not None:
-            args["image_url"] = _upload_image_input(image, 1)[0]
-        else:
-            args["aspect_ratio"] = aspect_ratio
-        if style == "vhs":
-            args["damage_level"] = damage_level
-        _seed_arg(args, seed)
-        print(f"[fal {endpoint}] {duration} с, 768p, ориентировочная стоимость "
-              f"~${0.08 * duration:.2f}")
-        result = _run_request(endpoint, args, est_seconds=max(30, duration * 4 + 20))
-        return _h3max_finish(result, f"minimax_h3max_{style.replace('-', '_')}", endpoint)
-
 # ---------------------------------------------------------------------------
 # Seedance 2.5 — до 30 секунд одним дублем, до 50 мультимодальных референсов
 # ---------------------------------------------------------------------------
@@ -7015,185 +6957,6 @@ class MinimaxH3Image:
 
 
 # ---------------------------------------------------------------------------
-# Апскейл и реставрация на FLUX: Flux Vision Upscaler и LucidFlux
-# ---------------------------------------------------------------------------
-
-_FLUX_UPS_RATE_MP = 0.1   # $ за мегапиксель результата у flux-vision-upscaler
-
-
-def _image_wh(image_tensor):
-    """(ширина, высота) первого кадра IMAGE-батча (B,H,W,C)."""
-    try:
-        return int(image_tensor.shape[2]), int(image_tensor.shape[1])
-    except Exception:
-        return 0, 0
-
-
-def _download_single_image(url):
-    """Один URL -> IMAGE-батч (1,H,W,3)."""
-    return _download_images_as_tensor([url])
-
-
-class FluxVisionUpscale:
-    """Flux Vision Upscaler — увеличение до 4x. Модель сначала сама описывает
-    картинку зрительно-языковой моделью, а потом ведёт апскейл по этому
-    описанию, поэтому детали дорисовываются осмысленно, а не просто резче.
-    Полученную подпись нода отдаёт выходом caption.
-
-    `creativity` — это сила денойза: на 0.1–0.2 результат почти не отходит от
-    оригинала, на 0.5 и выше модель начинает додумывать фактуру и мелочи.
-    Цена: $0.1 за мегапиксель результата, то есть увеличение картинки
-    1024x1024 вдвое даёт 4.2 МП и стоит примерно $0.42 — коэффициент входит
-    в цену квадратом, это стоит помнить."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "image": ("IMAGE",),
-                "upscale_factor": ("FLOAT", {
-                    "default": 2.0, "min": 1.0, "max": 4.0, "step": 0.1,
-                    "tooltip": "цена растёт как квадрат коэффициента"}),
-                "creativity": ("FLOAT", {
-                    "default": 0.3, "min": 0.0, "max": 1.0, "step": 0.05,
-                    "tooltip": "сила денойза: больше — больше отсебятины"}),
-                "guidance": ("FLOAT", {
-                    "default": 1.0, "min": 1.0, "max": 4.0, "step": 0.1,
-                    "tooltip": "насколько жёстко держаться подписи от VLM"}),
-                "steps": ("INT", {"default": 20, "min": 4, "max": 50}),
-            },
-            "optional": {
-                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
-                "enable_safety_checker": ("BOOLEAN", {"default": True}),
-            },
-        }
-
-    RETURN_TYPES = ("IMAGE", "STRING", "STRING", "INT")
-    RETURN_NAMES = ("image", "caption", "image_url", "seed")
-    FUNCTION = "upscale"
-    CATEGORY = "fal/Upscale"
-
-    def upscale(self, image, upscale_factor=2.0, creativity=0.3, guidance=1.0,
-                steps=20, seed=-1, enable_safety_checker=True):
-        _require_deps()
-        w, h = _image_wh(image)
-        args = {
-            "image_url": _upload_image_input(image, 1)[0],
-            "upscale_factor": float(upscale_factor),
-            "creativity": float(creativity),
-            "guidance": float(guidance),
-            "steps": int(steps),
-            "enable_safety_checker": bool(enable_safety_checker),
-        }
-        _seed_arg(args, seed)
-
-        endpoint = "fal-ai/flux-vision-upscaler"
-        if w and h:
-            out_mp = (w * upscale_factor) * (h * upscale_factor) / 1e6
-            print(f"[fal {endpoint}] {w}x{h} -> "
-                  f"{int(w * upscale_factor)}x{int(h * upscale_factor)} "
-                  f"({out_mp:.2f} МП), ориентировочная стоимость "
-                  f"~${_FLUX_UPS_RATE_MP * out_mp:.2f}")
-        else:
-            print(f"[fal {endpoint}] не удалось прочитать размер входа, "
-                  f"тариф $%.2f за МП результата" % _FLUX_UPS_RATE_MP)
-
-        result = _run_request(endpoint, args, est_seconds=30 + steps * 2)
-        img = (result or {}).get("image") or {}
-        url = img.get("url")
-        if not url:
-            raise RuntimeError(f"fal не вернул изображение: {result}")
-        caption = (result or {}).get("caption") or ""
-        if caption:
-            print(f"[fal {endpoint}] подпись от VLM: {caption[:300]}"
-                  f"{'…' if len(caption) > 300 else ''}")
-        seed_out = (result or {}).get("seed")
-        if img.get("width"):
-            print(f"[fal {endpoint}] готово: {img['width']}x{img.get('height')}")
-        return (_download_single_image(url), caption, url,
-                int(seed_out) if seed_out is not None else -1)
-
-
-class LucidFluxRestore:
-    """LucidFlux — реставрация битых и мыльных кадров на большом диффузионном
-    трансформере семейства FLUX (статья ICLR 2026). В отличие от обычного
-    апскейлера тянет не только разрешение: убирает компрессионные артефакты,
-    шум и расфокус, дорисовывая правдоподобную фактуру.
-
-    Размер результата задаётся напрямую. Если target_width и target_height
-    оставить нулями, нода посчитает их сама как размер входа, умноженный на
-    upscale_factor. Тариф fal на эту модель не опубликован — оценки в логе
-    не будет, проверяй расход в дашборде."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "image": ("IMAGE",),
-                "prompt": ("STRING", {
-                    "multiline": True,
-                    "default": "high-quality, clean, sharp, high-resolution photo",
-                    "tooltip": "куда вести реставрацию; модель обучена работать "
-                               "и без детального описания"}),
-                "upscale_factor": ("FLOAT", {
-                    "default": 2.0, "min": 1.0, "max": 4.0, "step": 0.1,
-                    "tooltip": "используется, только если target_* равны нулю"}),
-                "num_inference_steps": ("INT", {"default": 50, "min": 4, "max": 100}),
-                "guidance": ("FLOAT", {"default": 4.0, "min": 1.0, "max": 10.0,
-                                       "step": 0.1}),
-            },
-            "optional": {
-                "target_width": ("INT", {"default": 0, "min": 0, "max": 4096,
-                                         "step": 16,
-                                         "tooltip": "0 — считать из входа"}),
-                "target_height": ("INT", {"default": 0, "min": 0, "max": 4096,
-                                          "step": 16}),
-                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
-            },
-        }
-
-    RETURN_TYPES = ("IMAGE", "STRING")
-    RETURN_NAMES = ("image", "image_url")
-    FUNCTION = "restore"
-    CATEGORY = "fal/Upscale"
-
-    def restore(self, image, prompt, upscale_factor=2.0,
-                num_inference_steps=50, guidance=4.0,
-                target_width=0, target_height=0, seed=-1):
-        _require_deps()
-        w, h = _image_wh(image)
-        if target_width > 0 and target_height > 0:
-            tw, th = int(target_width), int(target_height)
-        elif w and h:
-            tw, th = int(w * upscale_factor), int(h * upscale_factor)
-        else:
-            tw = th = 1024
-            print("[fal lucidflux] размер входа не прочитался — беру 1024x1024")
-
-        args = {
-            "image_url": _upload_image_input(image, 1)[0],
-            "prompt": prompt,
-            "target_width": tw,
-            "target_height": th,
-            "num_inference_steps": int(num_inference_steps),
-            "guidance": float(guidance),
-        }
-        _seed_arg(args, seed)
-
-        endpoint = "fal-ai/lucidflux"
-        print(f"[fal {endpoint}] {w}x{h} -> {tw}x{th}, шагов "
-              f"{num_inference_steps}. Тариф fal на эту модель не опубликован — "
-              f"оценку стоимости не показываю")
-        result = _run_request(endpoint, args,
-                              est_seconds=30 + num_inference_steps * 2)
-        img = (result or {}).get("image") or {}
-        url = img.get("url")
-        if not url:
-            raise RuntimeError(f"fal не вернул изображение: {result}")
-        return _download_single_image(url), url
-
-
-# ---------------------------------------------------------------------------
 # FLUX Video Upscale (Black Forest Labs) — апскейл видео на FLUX 3
 # ---------------------------------------------------------------------------
 
@@ -8083,8 +7846,6 @@ NODE_CLASS_MAPPINGS = {
     "GPTImage25_fal": GPTImage25,
     "GPTImage26_fal": GPTImage26,
     "TopazVideoUpscale_fal": TopazVideoUpscale,
-    "FluxVisionUpscale_fal": FluxVisionUpscale,
-    "LucidFluxRestore_fal": LucidFluxRestore,
     "FluxVideoUpscale_fal": FluxVideoUpscale,
     "TopazVideoPrecision_fal": TopazVideoPrecision,
     "TopazVideoGenerative_fal": TopazVideoGenerative,
@@ -8131,7 +7892,6 @@ NODE_CLASS_MAPPINGS = {
     "MinimaxH3MaxExtend_fal": MinimaxH3MaxExtend,
     "MinimaxH3MaxInsert_fal": MinimaxH3MaxInsert,
     "MinimaxH3Max3DToVideo_fal": MinimaxH3Max3DToVideo,
-    "MinimaxH3MaxStyles_fal": MinimaxH3MaxStyles,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -8148,8 +7908,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "GPTImage25_fal": "GPT Image 2.5 Flare / Sunburst (fal)",
     "GPTImage26_fal": "GPT Image 2.6 Flare / Sunburst (fal)",
     "TopazVideoUpscale_fal": "Topaz Video Upscale (fal, старый эндпоинт)",
-    "FluxVisionUpscale_fal": "FLUX Vision Upscaler (fal)",
-    "LucidFluxRestore_fal": "LucidFlux Restore / Upscale (fal)",
     "FluxVideoUpscale_fal": "FLUX Video Upscale (fal)",
     "TopazVideoPrecision_fal": "Topaz Video Precision (fal)",
     "TopazVideoGenerative_fal": "Topaz Video Generative / Starlight (fal)",
@@ -8196,7 +7954,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MinimaxH3MaxExtend_fal": "MiniMax H3 Max Extend (fal)",
     "MinimaxH3MaxInsert_fal": "MiniMax H3 Max Insert Scene (fal)",
     "MinimaxH3Max3DToVideo_fal": "MiniMax H3 Max 3D-to-Video (fal)",
-    "MinimaxH3MaxStyles_fal": "MiniMax H3 Max Styles (fal)",
 }
 
 
