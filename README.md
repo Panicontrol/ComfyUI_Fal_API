@@ -1,6 +1,6 @@
 # ComfyUI Fal API
 
-Кастомные ноды ComfyUI для [fal.ai](https://fal.ai) — 69 узлов поверх облачных моделей:
+Кастомные ноды ComfyUI для [fal.ai](https://fal.ai) — 75 узлов поверх облачных моделей:
 видео (Seedance, LTX-2.3, MiniMax H3, Kling 4.0 и o3, Wan 3.0, Happy Wan, Veo 3.1, Gemini Omni, FLUX 3 Max, PixVerse), картинки (FLUX, GPT Image,
 Qwen, Seedream, Ideogram, Nano Banana, Kling Image, MAI-Image, H3 Image),
 апскейл и реставрация, сегментация, обучение LoRA. Локальная видеокарта не нужна — всё считается на стороне fal.
@@ -94,6 +94,12 @@ FAL_KEY = ваш-ключ
 | FLUX.3 Klein Edit | `blackforestlabs/flux-3/klein/edit-image` | Правка и композиция по 1–10 референсам, раскладка боксами. Плановая цена ~$0.009 за 1K |
 | FLUX 3.1 Image / Fast | `blackforestlabs/flux-3.1/{text-to-image,edit-image}` (+`fast`) | До 10 референсов (≥256 px), 1K/2K/4K, раскладка `bounding_boxes` (в edit — move/resize/remove объектов); fast вдвое дешевле. $0.015–0.28 |
 | Nano Banana 3 | `google/nano-banana-3` (+`/edit`) | До **8K**, пропорции до 8:1 и 1:8, прозрачный фон, веб- и графический поиск, `thinking_level`; edit принимает маску, видео и PDF. ≈$0.040 (1K) – $0.400 (8K) |
+| Nano Banana 3 Upsample | `google/nano-banana-3/upsample` | Апскейл 1–14 картинок до 2K/4K/8K за один запрос; ≈$0.059–0.400 за кадр |
+| Nano Banana 3 Segment | `google/nano-banana-3/segment` | Вырезание объектов на прозрачный RGBA: список объектов, свободный промпт, `marked_image`, `placement`; выход `alpha` |
+| Nano Banana 3 Layers / SVG | `google/nano-banana-3/{layer-decomposition,svg-layering}` | `decompose` — 3–6 полноразмерных PNG-слоёв; `svg` — редактируемый многослойный SVG (превью + текст SVG), до 14 референсов |
+| Nano Banana 3 Dense Perception | `google/nano-banana-3/dense-perception` | Карты пиксель-в-пиксель: `instance_segmentation`, `metric_depth`, `surface_normals` |
+| Seedream 5.5 Layerize | `bytedance/seedream/v5.5/layerize` | База + до 99 слоёв PNG, OCR форматированного текста; $0.03–0.0405 за слой + $0.012 |
+| Ideogram 4.5 | `ideogram/v4.5` (+`/edit`) | low/medium/high за $0.03/0.06/0.10 (edit: very_low $0.008, high $0.22), `magic_prompt`, маска, до 4 референсов, выход `alpha` |
 | FLUX.3 Klein | `blackforestlabs/flux-3/klein/text-to-image` | Генерация по подробным подписям, `bounding_boxes`, 256–4096 px. $0.008–0.036 |
 | FLUX.2 klein 9B | `fal-ai/flux-2/klein/9b` (+`/edit`) | 4–8 шагов, до 4 референсов; $0.009/МП (t2i), $0.011/МП (edit) |
 | Z-Image Turbo | `fal-ai/z-image/turbo` | 6B-модель Tongyi, 1–8 шагов, `acceleration`; $0.005 за МП |
