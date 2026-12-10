@@ -7715,10 +7715,14 @@ class HappyWanVideo:
 
     • generate — без медиа text-to-video, с image — image-to-video
       (плюс end_image как последний кадр);
-    • reference (только prime) — до 50 картинок, 10 видео и 10 аудио;
-    • edit (только prime) — правка исходного ролика по промпту;
-    • extend (только prime) — продолжение ролика; результат — только новый
-      сегмент.
+    • reference — до 50 картинок, 10 видео и 10 аудио (картинки и аудио
+      бесплатны, видео-референсы оплачиваются);
+    • edit — правка исходного ролика по промпту (свои картинки и аудио
+      допустимы);
+    • extend — продолжение ролика; результат — только новый сегмент.
+
+    Все четыре режима есть и у standard, и у prime; prime дороже за секунду,
+    но даёт последний кадр в i2v и до 45 с.
 
     duration = 0 — модель выберет саму длину; у prime до 45 с. Цена
     $0.05/0.10/0.20 за секунду (prime $0.068/0.14/0.28); у edit и extend
@@ -7771,17 +7775,9 @@ class HappyWanVideo:
                  reference_audio_urls="", source_video=None):
         _require_deps()
         prime = tier == "prime"
-        if task != "generate" and not prime:
-            raise RuntimeError(
-                f"Happy Wan: task = {task} есть только у prime — переключи tier "
-                f"на prime или верни task = generate.")
         if task in ("edit", "extend") and source_video is None:
             raise RuntimeError(
                 f"Happy Wan {task}: подключи исходный ролик в source_video.")
-        if task == "generate" and end_image is not None and not prime:
-            raise RuntimeError(
-                "Happy Wan standard: последний кадр (end_image) есть только у "
-                "prime — убери его или переключи tier.")
         if end_image is not None and image is None:
             raise RuntimeError("Happy Wan: end_image работает только вместе с image.")
 
@@ -7796,7 +7792,8 @@ class HappyWanVideo:
                 source_video, label="исходник", min_duration=0.0)
             args["video_url"] = url
             input_secs = dur or 0.0
-            endpoint = f"alibaba/happy-wan/prime/{'edit' if task == 'edit' else 'extend'}-video"
+            endpoint = (f"alibaba/happy-wan/{'prime/' if prime else ''}"
+                        f"{'edit' if task == 'edit' else 'extend'}-video")
         elif task == "reference":
             img_refs = (_upload_image_input(images_batch, 50)
                         if images_batch is not None else [])
@@ -7830,7 +7827,8 @@ class HappyWanVideo:
             if aud_refs:
                 args["reference_audio_urls"] = aud_refs
             input_secs = vid_secs
-            endpoint = "alibaba/happy-wan/prime/reference-to-video"
+            endpoint = (f"alibaba/happy-wan/{'prime/' if prime else ''}"
+                        f"reference-to-video")
             print(f"[fal happy-wan] референсы: {len(img_refs)} картинок / "
                   f"{len(vid_refs)} видео / {len(aud_refs)} аудио")
         elif image is not None:
@@ -7846,7 +7844,7 @@ class HappyWanVideo:
         cost = rate * secs + rate * 0.6 * input_secs
         tail = (f", вход {input_secs:.1f} с" if input_secs else "")
         print(f"[fal {endpoint}] ориентировочная стоимость: ~${cost:.2f} "
-              f"({secs} с, {resolution}, {tier}{tail})")
+              f"({secs} с, {resolution}, {tier}, task = {task}{tail})")
         result = _run_request(endpoint, args, est_seconds=secs * 8 + 120) or {}
         video = result.get("video") or {}
         if not video.get("url"):
@@ -9440,7 +9438,304 @@ class Ideogram45:
         return images, alpha, "\n".join(urls)
 
 
+
+# ---------------------------------------------------------------------------
+# Видео из картинки и аудио: OmniHuman v2, H3 Max Lip Sync,
+# Vidu Q4 Reference, HeyGen Video Reference
+# ---------------------------------------------------------------------------
+
+def _audio_seconds(audio):
+    """Длительность AUDIO-входа ComfyUI в секундах (для оценки цены)."""
+    try:
+        wf = audio["waveform"]
+        sr = int(audio["sample_rate"])
+        samples = int(wf.shape[-1]) if hasattr(wf, "shape") else int(len(wf[0]))
+        return samples / float(sr)
+    except Exception:
+        return 0.0
+
+
+class OmniHumanV2:
+    """OmniHuman v2 (ByteDance) — оживляет человека на фото под аудиодорожку:
+    мимика, эмоции и жесты следуют за речью. prompt необязателен и управляет
+    сценой, движением и камерой (китайский, английский, японский, корейский,
+    испанский, индонезийский).
+
+    Длительность ролика равна длине аудио, поэтому цена считается по ней:
+    $0.105 за секунду. Картинка — до 30 МБ, отношение сторон 0.4–2.5.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE", {"tooltip": "человек на кадре; пропорции 0.4–2.5"}),
+                "audio": ("AUDIO", {"tooltip": "речь или песня: под неё движется мимика"}),
+            },
+            "optional": {
+                "prompt": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                      "сцена, движение и камера (необязательно)"}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES + ("FLOAT",)
+    RETURN_NAMES = RETURN_NAMES + ("duration",)
+    FUNCTION = "generate"
+    CATEGORY = "fal/ByteDance"
+
+    def generate(self, image, audio, prompt=""):
+        _require_deps()
+        secs = _audio_seconds(audio)
+        args = {"image_url": _upload_image_input(image, 1)[0],
+                "audio_url": _upload_audio_input(audio)}
+        if prompt.strip():
+            args["prompt"] = prompt
+        print(f"[fal bytedance/omnihuman/v2] аудио {secs:.1f} с, "
+              f"ориентировочная стоимость: ~${0.105 * secs:.2f}")
+        result = _run_request("bytedance/omnihuman/v2", args,
+                              est_seconds=int(secs * 20) + 120) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        return _finish(video["url"], "omnihuman") + (float(result.get("duration") or secs),)
+
+
+class MinimaxH3MaxLipSync:
+    """MiniMax H3 Max Lip Sync — синхронизация губ по аудио: берёт картинку и
+    дорожку не короче 5 секунд, ведёт мимику под речь. enable_transcription
+    расшифровывает аудио и использует текст как подсказку (выключи, если
+    дорожка без речи).
+
+    Разрешение 480P/768P/1080P/2K; пропорции берутся ближайшие к картинке.
+    Цена $0.05/0.08/0.16 за секунду (480P/768P/1080P) плюс токены за
+    референсы сверх включённых 4096.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE", {"tooltip": "лицо/человек; пропорции 0.4–2.5"}),
+                "audio": ("AUDIO", {"tooltip": "дорожка не короче 5 с"}),
+                "resolution": (["768P", "1080P", "480P", "2K"], {"default": "768P"}),
+            },
+            "optional": {
+                "enable_transcription": ("BOOLEAN", {"default": True, "tooltip":
+                                                     "расшифровать аудио и использовать текст"}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES + ("FLOAT", "INT")
+    RETURN_NAMES = RETURN_NAMES + ("duration", "seed")
+    FUNCTION = "generate"
+    CATEGORY = "fal/MiniMax"
+
+    def generate(self, image, audio, resolution="768P",
+                 enable_transcription=True, seed=-1):
+        _require_deps()
+        secs = _audio_seconds(audio)
+        if secs and secs < 5:
+            raise RuntimeError(
+                f"H3 Max Lip Sync: аудио {secs:.1f} с — нужно не короче 5 с.")
+        args = {"image_url": _upload_image_input(image, 1)[0],
+                "audio_url": _upload_audio_input(audio),
+                "resolution": resolution,
+                "enable_transcription": bool(enable_transcription)}
+        _seed_arg(args, seed)
+        rate = {"480P": 0.05, "768P": 0.08, "1080P": 0.16, "2K": 0.16}.get(
+            resolution, 0.08)
+        print(f"[fal minimax/h3-max/lip-sync/image-to-video] {resolution}, "
+              f"аудио {secs:.1f} с, ориентировочно ~${rate * secs:.2f} + токены")
+        result = _run_request("minimax/h3-max/lip-sync/image-to-video", args,
+                              est_seconds=int(secs * 20) + 120) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        seed_out = result.get("seed")
+        return (_finish(video["url"], "h3max_lipsync")
+                + (float(result.get("duration") or secs),
+                   int(seed_out) if seed_out is not None else -1))
+
+
+class ViduQ4Reference:
+    """Vidu Q4 Reference — видео по референсам: до 12 картинок и до 3
+    mp3-аудио, 3–16 с, 540p–4K. В промпте ссылки на референсы по порядку.
+
+    audio переключает генерацию диалога и звуковых эффектов в самом видео
+    (на цену не влияет). Цена за секунду: $0.045 (540p), $0.095 (720p),
+    $0.12 (1080p), $0.19 (2K), $0.39 (4K).
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                      "что происходит; до 5000 символов"}),
+                "duration": ("INT", {"default": 5, "min": 3, "max": 16}),
+                "resolution": (["720p", "1080p", "540p", "2K", "4K"],
+                               {"default": "720p"}),
+                "aspect_ratio": (["16:9", "9:16", "4:3", "3:4", "1:1"],
+                                 {"default": "16:9"}),
+            },
+            "optional": {
+                "images_batch": ("IMAGE", {"tooltip":
+                                           "батч референсов: каждый кадр — отдельная картинка (до 12)"}),
+                "reference_1": ("IMAGE",), "reference_2": ("IMAGE",),
+                "reference_3": ("IMAGE",), "reference_4": ("IMAGE",),
+                "reference_urls": ("STRING", {"multiline": True, "default": ""}),
+                "reference_audio_1": ("AUDIO", {"tooltip": "mp3-референс 3–16 с (до 3 штук)"}),
+                "reference_audio_urls": ("STRING", {"multiline": True, "default": ""}),
+                "audio": ("BOOLEAN", {"default": False, "tooltip":
+                                      "генерировать диалог и звуки в видео"}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES
+    RETURN_NAMES = RETURN_NAMES
+    FUNCTION = "generate"
+    CATEGORY = "fal/Vidu"
+
+    def generate(self, prompt, duration=5, resolution="720p", aspect_ratio="16:9",
+                 images_batch=None, reference_1=None, reference_2=None,
+                 reference_3=None, reference_4=None, reference_urls="",
+                 reference_audio_1=None, reference_audio_urls="", audio=False,
+                 seed=-1):
+        _require_deps()
+        img_refs = (_upload_image_input(images_batch, 12)
+                    if images_batch is not None else [])
+        for r in (reference_1, reference_2, reference_3, reference_4):
+            if r is not None and len(img_refs) < 12:
+                img_refs += _upload_image_input(r, 12 - len(img_refs))
+        img_refs += _resolve_media_list(reference_urls, 12 - len(img_refs))
+        aud_refs = []
+        if reference_audio_1 is not None:
+            aud_refs.append(_upload_audio_input(reference_audio_1))
+        aud_refs += _resolve_media_list(reference_audio_urls, 3 - len(aud_refs))
+        if not img_refs:
+            raise RuntimeError(
+                "Vidu Q4 Reference: нужен хотя бы один референс-кадр "
+                "(images_batch или reference_1).")
+        args = {"prompt": prompt[:5000], "duration": int(duration),
+                "resolution": resolution, "aspect_ratio": aspect_ratio,
+                "audio": bool(audio), "reference_image_urls": img_refs}
+        if aud_refs:
+            args["reference_audio_urls"] = aud_refs
+        _seed_arg(args, seed)
+        rate = {"540p": 0.045, "720p": 0.095, "1080p": 0.12, "2K": 0.19,
+                "4K": 0.39}.get(resolution, 0.095)
+        print(f"[fal fal-ai/vidu/q4/reference-to-video] референсов: "
+              f"{len(img_refs)} картинок / {len(aud_refs)} аудио, "
+              f"ориентировочно ~${rate * duration:.2f} ({duration} с, {resolution})")
+        result = _run_request("fal-ai/vidu/q4/reference-to-video", args,
+                              est_seconds=duration * 20 + 90) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        cover = (result.get("cover_image") or {}).get("url")
+        if cover:
+            print(f"[fal vidu] обложка: {cover}")
+        return _finish(video["url"], "vidu_q4")
+
+
+class HeyGenVideoReference:
+    """HeyGen Video Reference — видео по референсам (до картинок, видео и
+    аудио), 5–30 с, 480p–2K. prompt_enhancement: turbo (быстро), quality,
+    ultraquality или disabled (промпт как есть).
+
+    Цена за секунду: $0.025 (480p), $0.05 (768p), $0.08 (1080p), $0.095 (2K).
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "duration": ("INT", {"default": 5, "min": 5, "max": 30}),
+                "resolution": (["768p", "1080p", "480p", "2k"], {"default": "768p"}),
+                "aspect_ratio": (["adaptive", "21:9", "16:9", "4:3", "1:1",
+                                  "3:4", "9:16"], {"default": "adaptive"}),
+                "prompt_enhancement": (["turbo", "quality", "ultraquality",
+                                        "disabled"], {"default": "turbo"}),
+            },
+            "optional": {
+                "images_batch": ("IMAGE", {"tooltip":
+                                           "батч референсов: каждый кадр — отдельная картинка"}),
+                "reference_1": ("IMAGE",), "reference_2": ("IMAGE",),
+                "reference_3": ("IMAGE",), "reference_4": ("IMAGE",),
+                "reference_urls": ("STRING", {"multiline": True, "default": ""}),
+                "reference_video_1": ("VIDEO",),
+                "reference_video_urls": ("STRING", {"multiline": True, "default": ""}),
+                "reference_audio_1": ("AUDIO",),
+                "reference_audio_urls": ("STRING", {"multiline": True, "default": ""}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES + ("INT",)
+    RETURN_NAMES = RETURN_NAMES + ("seed",)
+    FUNCTION = "generate"
+    CATEGORY = "fal/HeyGen"
+
+    def generate(self, prompt, duration=5, resolution="768p",
+                 aspect_ratio="adaptive", prompt_enhancement="turbo",
+                 images_batch=None, reference_1=None, reference_2=None,
+                 reference_3=None, reference_4=None, reference_urls="",
+                 reference_video_1=None, reference_video_urls="",
+                 reference_audio_1=None, reference_audio_urls="", seed=-1):
+        _require_deps()
+        img_refs = (_upload_image_input(images_batch, 20)
+                    if images_batch is not None else [])
+        for r in (reference_1, reference_2, reference_3, reference_4):
+            if r is not None and len(img_refs) < 20:
+                img_refs += _upload_image_input(r, 20 - len(img_refs))
+        img_refs += _resolve_media_list(reference_urls, 20 - len(img_refs))
+        vid_refs = []
+        if reference_video_1 is not None:
+            vurl, _, _, _, _ = _upload_video_input_ex(
+                reference_video_1, label="видео-референс", min_duration=0.0)
+            vid_refs.append(vurl)
+        vid_refs += _resolve_media_list(reference_video_urls, 20 - len(vid_refs))
+        aud_refs = []
+        if reference_audio_1 is not None:
+            aud_refs.append(_upload_audio_input(reference_audio_1))
+        aud_refs += _resolve_media_list(reference_audio_urls, 20 - len(aud_refs))
+        if not (img_refs or vid_refs or aud_refs):
+            raise RuntimeError(
+                "HeyGen Video Reference: нужен хотя бы один референс — картинка, "
+                "видео или аудио.")
+        args = {"prompt": prompt, "duration": int(duration),
+                "resolution": resolution, "aspect_ratio": aspect_ratio,
+                "prompt_enhancement": prompt_enhancement}
+        if img_refs:
+            args["reference_image_urls"] = img_refs
+        if vid_refs:
+            args["reference_video_urls"] = vid_refs
+        if aud_refs:
+            args["reference_audio_urls"] = aud_refs
+        _seed_arg(args, seed)
+        rate = {"480p": 0.025, "768p": 0.05, "1080p": 0.08, "2k": 0.095}.get(
+            resolution, 0.05)
+        print(f"[fal heygen/heygen-video/reference-to-video] референсов: "
+              f"{len(img_refs)} картинок / {len(vid_refs)} видео / {len(aud_refs)} аудио, "
+              f"ориентировочно ~${rate * duration:.2f} ({duration} с, {resolution})")
+        result = _run_request("heygen/heygen-video/reference-to-video", args,
+                              est_seconds=duration * 20 + 90) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        seed_out = result.get("seed")
+        return _finish(video["url"], "heygen_ref") + (
+            int(seed_out) if seed_out is not None else -1,)
+
+
 NODE_CLASS_MAPPINGS = {
+    "OmniHumanV2_fal": OmniHumanV2,
+    "MinimaxH3MaxLipSync_fal": MinimaxH3MaxLipSync,
+    "ViduQ4Reference_fal": ViduQ4Reference,
+    "HeyGenVideoReference_fal": HeyGenVideoReference,
     "NanoBanana3Upsample_fal": NanoBanana3Upsample,
     "NanoBanana3Segment_fal": NanoBanana3Segment,
     "NanoBanana3Layers_fal": NanoBanana3Layers,
@@ -9519,6 +9814,10 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "OmniHumanV2_fal": "OmniHuman v2 — фото + аудио (fal)",
+    "MinimaxH3MaxLipSync_fal": "MiniMax H3 Max Lip Sync (fal)",
+    "ViduQ4Reference_fal": "Vidu Q4 Reference-to-Video (fal)",
+    "HeyGenVideoReference_fal": "HeyGen Video Reference-to-Video (fal)",
     "NanoBanana3Upsample_fal": "Nano Banana 3 Upsample (fal)",
     "NanoBanana3Segment_fal": "Nano Banana 3 Segment (fal)",
     "NanoBanana3Layers_fal": "Nano Banana 3 Layers / SVG (fal)",

@@ -453,7 +453,8 @@ const CALCS = {
       : { "480p": 0.05, "720p": 0.10, "1080p": 0.20 };
     const per = table[v.resolution] ?? 0.10;
     const secs = v.duration > 0 ? v.duration : 5;
-    const inputTail = (v.task === "edit" || v.task === "extend") ? "+" : "";
+    const inputTail = (v.task === "edit" || v.task === "extend"
+      || v.task === "reference") ? "+" : "";
     return `≈ ${fmt(per * secs)}${inputTail}`;
   },
   Veo31Video_fal: (v) => {
@@ -513,6 +514,20 @@ const CALCS = {
     const q = v.quality || "medium";
     const per = { low: 0.03, medium: 0.06, high: 0.10 }[q] ?? 0.06;
     return `≈ ${fmt(per * (v.num_images || 1))}`;
+  },
+  // аудио-модели: цена зависит от длины аудио, JS её не видит — даём тариф
+  OmniHumanV2_fal: () => "$0.105/с (по длине аудио)",
+  MinimaxH3MaxLipSync_fal: (v) => {
+    const rate = { "480P": 0.05, "768P": 0.08, "1080P": 0.16, "2K": 0.16 }[v.resolution] ?? 0.08;
+    return `${fmt(rate)}/с (по длине аудио)`;
+  },
+  ViduQ4Reference_fal: (v) => {
+    const rate = { "540p": 0.045, "720p": 0.095, "1080p": 0.12, "2K": 0.19, "4K": 0.39 }[v.resolution] ?? 0.095;
+    return `≈ ${fmt(rate * (v.duration || 5))}`;
+  },
+  HeyGenVideoReference_fal: (v) => {
+    const rate = { "480p": 0.025, "768p": 0.05, "1080p": 0.08, "2k": 0.095 }[v.resolution] ?? 0.05;
+    return `≈ ${fmt(rate * (v.duration || 5))}`;
   },
 };
 
