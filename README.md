@@ -1,6 +1,6 @@
 # ComfyUI Fal API
 
-Кастомные ноды ComfyUI для [fal.ai](https://fal.ai) — 55 узлов поверх облачных моделей:
+Кастомные ноды ComfyUI для [fal.ai](https://fal.ai) — 63 узла поверх облачных моделей:
 видео (Seedance, LTX-2.3, MiniMax H3, Kling 4.0, Wan), картинки (FLUX, GPT Image,
 Qwen, Seedream, Ideogram, Nano Banana, Kling Image, MAI-Image, H3 Image),
 апскейл и реставрация, сегментация, обучение LoRA. Локальная видеокарта не нужна — всё считается на стороне fal.
@@ -67,6 +67,7 @@ FAL_KEY = ваш-ключ
 | Kling Video | `fal-ai/kling-video/<версия>/<тир>/*-to-video` | 2.6 Pro (только image-to-video, со звуком) и 2.1 master (t2v + i2v). Режимы 2.1 pro / standard удалены: их text-to-video снят с fal |
 | Kling 4.0 Video | `kling/v4/{text,image}-to-video` (+`flash`) | 3–30 с, 720p/1080p/4K, 10-битный HDR, первый/последний кадр, до 8 ключевых кадров, многосценный `multi_prompt`; flash — 720p, 3–20 с, $0.094/с |
 | Kling 4.0 Reference-to-Video | `kling/v4/reference-to-video` (+`flash`), `kling/v4/flash/video-to-video` | До 10 картинок + 5 видео + 7 элементов (персонажи с видами/видео/голосом); `task: editing` на flash — правка исходного ролика; `keep_audio` |
+| Happy Wan Video | `alibaba/happy-wan/{text,image}-to-video`, `alibaba/happy-wan/prime/text-to-video` | Видео со звуком, 480p/720p/1080p, первый/последний кадр; prime быстрее и дороже (только t2v). $0.05–0.28/с |
 | Wan 3.0 Video | `alibaba/wan-3.0/{text,image,reference}-to-video` | 2–30 с одним дублем, до 1080p, звук; i2v с первым/последним кадром; reference: 10 картинок + 5 видео + 5 аудио, `web_url`/`file_url` через `enable_thinking`. $0.05/0.10/0.20 за секунду |
 
 ### Картинки
@@ -86,6 +87,10 @@ FAL_KEY = ваш-ключ
 | Bria Fibo 2.0 Edit | `bria/fibo-2/edit` | Правка по инструкции, до 4 картинок `<image_1>…`, правка по маске; возвращает VGL (JSON-промпт) для доработки. $0.04 |
 | FLUX.3 Klein Edit | `blackforestlabs/flux-3/klein/edit-image` | Правка и композиция по 1–10 референсам, раскладка боксами. Плановая цена ~$0.009 за 1K |
 | FLUX 3.1 Image / Fast | `blackforestlabs/flux-3.1/{text-to-image,edit-image}` (+`fast`) | До 10 референсов (≥256 px), 1K/2K/4K, раскладка `bounding_boxes` (в edit — move/resize/remove объектов); fast вдвое дешевле. $0.015–0.28 |
+| Nano Banana 3 | `google/nano-banana-3` (+`/edit`) | До **8K**, пропорции до 8:1 и 1:8, прозрачный фон, веб- и графический поиск, `thinking_level`; edit принимает маску, видео и PDF. ≈$0.040 (1K) – $0.400 (8K) |
+| FLUX.3 Klein | `blackforestlabs/flux-3/klein/text-to-image` | Генерация по подробным подписям, `bounding_boxes`, 256–4096 px. $0.008–0.036 |
+| FLUX.2 klein 9B | `fal-ai/flux-2/klein/9b` (+`/edit`) | 4–8 шагов, до 4 референсов; $0.009/МП (t2i), $0.011/МП (edit) |
+| Z-Image Turbo | `fal-ai/z-image/turbo` | 6B-модель Tongyi, 1–8 шагов, `acceleration`; $0.005 за МП |
 | Qwen Image 3 | `alibaba/qwen-image-3/{text-to-image,edit}` | 1–3 референса (порядок важен: image 1…3), промпт до 5000 символов, $0.04 за 1K / $0.075 за 2K |
 | Ideogram 4.6 | `ideogram/v4.6` (+`/edit`) | Типографика; edit: источник + до 4 референсов + маска (чёрное = править, нода инвертирует сама), `edit_precision: high` — точечная правка; прозрачный фон, выход `alpha` |
 | MAI-Image-2.7 / Flash | `microsoft/mai-image-2.7/{text-to-image,edit}` (+`flash`) | До 5 референсов, 1K/2K, прозрачный фон + `alpha`; flash ≈ втрое дешевле; токенная оплата |
@@ -109,6 +114,14 @@ FAL_KEY = ваш-ключ
 | Topaz Frame Interpolation | `topaz/interpolate/video` | Apollo / Chronos / Aion: смена частоты до 120 fps и слоумо до 8x |
 | Frame Interpolation FILM / RIFE | `fal-ai/film/video`, `fal-ai/rife/video` | Дешёвая интерполяция для черновиков и анимации, $0.0013 за секунду вычислений |
 | Topaz SDR to HDR | `topaz/sdr-to-hdr/video` | Hyperion 2.5: SDR → HDR10, 10-битный ProRes 422 HQ или H.265 |
+
+### Апскейл, фон и расширение кадра
+
+| Нода | Эндпоинт fal | Что делает |
+|---|---|---|
+| Recraft Crisp Upscale | `fal-ai/recraft/upscale/crisp` | Увеличение с проработкой мелких деталей и лиц; $0.004 за картинку независимо от размера |
+| BiRefNet v2 Background Removal | `fal-ai/birefnet/v2` | Вырезание фона: 6 вариантов модели, разрешение до 2304², отдельная маска. $0.0006/с вычислений |
+| Image Outpaint | `fal-ai/image-apps-v2/outpaint` | Дорисовка за границами кадра: поля до 700 px на сторону, `zoom_out_percentage`; ≈$0.035/МП |
 
 ### Сегментация, LoRA, утилиты
 
