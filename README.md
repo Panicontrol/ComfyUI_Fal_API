@@ -1,6 +1,6 @@
 # ComfyUI Fal API
 
-Кастомные ноды ComfyUI для [fal.ai](https://fal.ai) — 68 узлов поверх облачных моделей:
+Кастомные ноды ComfyUI для [fal.ai](https://fal.ai) — 69 узлов поверх облачных моделей:
 видео (Seedance, LTX-2.3, MiniMax H3, Kling 4.0 и o3, Wan 3.0, Happy Wan, Veo 3.1, Gemini Omni, FLUX 3 Max, PixVerse), картинки (FLUX, GPT Image,
 Qwen, Seedream, Ideogram, Nano Banana, Kling Image, MAI-Image, H3 Image),
 апскейл и реставрация, сегментация, обучение LoRA. Локальная видеокарта не нужна — всё считается на стороне fal.
@@ -70,6 +70,7 @@ FAL_KEY = ваш-ключ
 | Happy Wan Video | `alibaba/happy-wan/{text,image}-to-video`, `prime/{text,image,reference}-to-video`, `prime/{edit,extend}-video` | Звук, 480p–1080p; standard — t2v/i2v, **prime** — ещё последний кадр, до 50 референсов, правка и продолжение ролика, до 45 с. $0.05–0.28/с |
 | Veo 3.1 | `fal-ai/veo3.1` (+`/image-to-video`) | 4/6/8 с, 720p–4K, нативное аудио, `negative_prompt`, `auto_fix`. $0.20–0.60/с |
 | Gemini Omni Flash 1.2 | `google/gemini-omni-flash/v1.2/{text,image,reference}-to-video` | До 15 с, 360p–4K, аудио включено, первый/последний кадр, до 10 картинок и 3 видео-референсов. $0.027–0.246/с |
+| FLUX 3.1 Video | `blackforestlabs/flux-3.1[/fast]/{text,image,reference}-to-video` | 5–20 с или auto, 720p–4K; i2v и reference (до 8 картинок/видео/аудио, видео и аудио — первые 20 с); fast дешевле. $0.10–0.44/с |
 | FLUX 3 Max Video | `blackforestlabs/flux-3-max/{text,image,keyframes}-to-video` | 5–20 с, 720p–4K, звук, `reasoning_level`, до 10 ключевых кадров с позициями. $0.17–0.80/с |
 | Kling o3 Image-to-Video | `fal-ai/kling-video/o3/{standard,pro}/image-to-video` | 3–15 с, первый/последний кадр, `multi_prompt`, аудио. $0.084–0.168/с |
 | PixVerse V6 Max | `pixverse/v6/max/{text,image}-to-video` | 1–15 с, 360p–1080p, стили (anime/clay/comic…), multi-clip. $0.054–0.252/с |

@@ -480,6 +480,15 @@ const CALCS = {
     const per = v.generate_audio_switch ? table[1] : table[0];
     return `≈ ${fmt(per * (v.duration || 5))}`;
   },
+  // FLUX 3.1 Video: $/с по разрешению и режиму; без референсов дешевле
+  Flux31Video_fal: (v) => {
+    const table = v.tier === "fast"
+      ? { "720p": [0.10, 0.11], "1080p": [0.20, 0.21], "1440p": [0.26, 0.28], "2160p": [0.39, 0.42] }
+      : { "720p": [0.12, 0.13], "1080p": [0.22, 0.23], "1440p": [0.28, 0.30], "2160p": [0.41, 0.44] };
+    const pair = table[v.resolution] ?? table["720p"];
+    const secs = v.duration === "auto" ? 8 : parseInt(v.duration, 10);
+    return `≈ ${fmt(pair[0] * secs)}${v.duration === "auto" ? "+" : ""}`;
+  },
 };
 
 // Стартовый размер нод с длинным промптом: многострочные виджеты в ComfyUI

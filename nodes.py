@@ -8824,7 +8824,158 @@ class PixVerseV6Video:
         return _finish(video["url"], "pixverse")
 
 
+
+# ---------------------------------------------------------------------------
+# FLUX 3.1 Video (Black Forest Labs) — t2v, i2v и reference, 5–20 с, до 4K
+# ---------------------------------------------------------------------------
+
+FLUX31V_DURATIONS = ["auto"] + [str(i) for i in range(5, 21)]
+FLUX31V_RES = ["720p", "1080p", "1440p", "2160p"]
+FLUX31V_ASPECTS = ["auto", "21:9", "2:1", "16:9", "4:3", "1:1", "3:4", "9:16", "9:21"]
+# $ за секунду: tier -> режим -> разрешение
+_FLUX31V_RATE = {
+    "standard": {"plain": {"720p": 0.12, "1080p": 0.22, "1440p": 0.28, "2160p": 0.41},
+                 "reference": {"720p": 0.13, "1080p": 0.23, "1440p": 0.30, "2160p": 0.44}},
+    "fast": {"plain": {"720p": 0.10, "1080p": 0.20, "1440p": 0.26, "2160p": 0.39},
+             "reference": {"720p": 0.11, "1080p": 0.21, "1440p": 0.28, "2160p": 0.42}},
+}
+
+
+class Flux31Video:
+    """FLUX 3.1 Video (Black Forest Labs) через fal — видео 5–20 с (или auto),
+    720p/1080p/1440p/4K. Режим выбирается по входам:
+
+    • без медиа — text-to-video;
+    • image — image-to-video (кадр-открывашка);
+    • референсы — reference-to-video: до 8 медиа суммарно (картинки, видео,
+      аудио; у видео берутся первые 20 с, у аудио — первые 20 из 60).
+      В промпте ссылки: image 1, video 1, audio 1.
+
+    tier = fast — быстрый уровень, примерно на 2 цента за секунду дешевле.
+    safety_tolerance: 0 — строже всего, 4 — мягче. duration = auto — модель
+    сама выберет длину по промпту и референсам.
+
+    Цена за секунду (standard): $0.12/0.22/0.28/0.41 для t2v и i2v,
+    $0.13/0.23/0.30/0.44 для reference; fast: $0.10–0.42.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "tier": (["standard", "fast"], {"default": "standard", "tooltip":
+                                                "fast дешевле и быстрее"}),
+                "resolution": (FLUX31V_RES, {"default": "720p"}),
+                "aspect_ratio": (FLUX31V_ASPECTS, {"default": "auto"}),
+                "duration": (FLUX31V_DURATIONS, {"default": "auto", "tooltip":
+                                                 "auto — модель выберет сама"}),
+            },
+            "optional": {
+                "image": ("IMAGE", {"tooltip": "кадр-открывашка (image-to-video)"}),
+                "images_batch": ("IMAGE", {"tooltip":
+                                           "батч референсов (reference): каждый кадр — отдельный референс"}),
+                "reference_1": ("IMAGE",), "reference_2": ("IMAGE",),
+                "reference_3": ("IMAGE",), "reference_4": ("IMAGE",),
+                "reference_urls": ("STRING", {"multiline": True, "default": ""}),
+                "reference_video_1": ("VIDEO", {"tooltip":
+                                                "видео-референс: с motion и стилем; первые 20 с"}),
+                "reference_video_urls": ("STRING", {"multiline": True, "default": ""}),
+                "reference_audio_1": ("AUDIO", {"tooltip":
+                                                "аудио-референс, первые 20 с"}),
+                "reference_audio_urls": ("STRING", {"multiline": True, "default": ""}),
+                "safety_tolerance": ("INT", {"default": 2, "min": 0, "max": 4}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES
+    RETURN_NAMES = RETURN_NAMES
+    FUNCTION = "generate"
+    CATEGORY = "fal/FLUX"
+
+    def generate(self, prompt, tier="standard", resolution="720p",
+                 aspect_ratio="auto", duration="auto", image=None,
+                 images_batch=None, reference_1=None, reference_2=None,
+                 reference_3=None, reference_4=None, reference_urls="",
+                 reference_video_1=None, reference_video_urls="",
+                 reference_audio_1=None, reference_audio_urls="",
+                 safety_tolerance=2):
+        _require_deps()
+        if not prompt.strip():
+            raise RuntimeError("FLUX 3.1 Video: нужен prompt.")
+        if images_batch is not None and len(images_batch) > 8:
+            print(f"[fal flux-3.1-video] ВНИМАНИЕ: кадров в батче "
+                  f"{len(images_batch)}, лимит референсов 8 — лишние НЕ отправлены")
+        img_refs = (_upload_image_input(images_batch, 8)
+                    if images_batch is not None else [])
+        for r in (reference_1, reference_2, reference_3, reference_4):
+            if r is not None and len(img_refs) < 8:
+                img_refs += _upload_image_input(r, 8 - len(img_refs))
+        img_refs += _resolve_media_list(reference_urls, 8 - len(img_refs))
+
+        vid_refs = []
+        if reference_video_1 is not None:
+            vurl, _, _, _, _ = _upload_video_input_ex(
+                reference_video_1, label="видео-референс", min_duration=0.0)
+            vid_refs.append(vurl)
+        vid_refs += _resolve_media_list(reference_video_urls, 8 - len(vid_refs))
+
+        aud_refs = []
+        if reference_audio_1 is not None:
+            aud_refs.append(_upload_audio_input(reference_audio_1))
+        aud_refs += _resolve_media_list(reference_audio_urls, 8 - len(aud_refs))
+
+        total_refs = len(img_refs) + len(vid_refs) + len(aud_refs)
+        if total_refs > 8:
+            raise RuntimeError(
+                f"FLUX 3.1 Video: референсов {total_refs} — суммарно по картинкам, "
+                f"видео и аудио допустимо максимум 8.")
+
+        args = {"prompt": prompt, "resolution": resolution,
+                "aspect_ratio": aspect_ratio,
+                "safety_tolerance": int(safety_tolerance)}
+        if duration != "auto":
+            args["duration"] = int(duration)
+
+        if total_refs:
+            if img_refs:
+                args["image_urls"] = img_refs
+            if vid_refs:
+                args["video_urls"] = vid_refs
+            if aud_refs:
+                args["audio_urls"] = aud_refs
+            endpoint = (f"blackforestlabs/flux-3.1/"
+                        f"{'fast/' if tier == 'fast' else ''}reference-to-video")
+            mode = "reference"
+            print(f"[fal flux-3.1-video] референсы: {len(img_refs)} картинок / "
+                  f"{len(vid_refs)} видео / {len(aud_refs)} аудио")
+        elif image is not None:
+            args["image_url"] = _upload_image_input(image, 1)[0]
+            endpoint = (f"blackforestlabs/flux-3.1/"
+                        f"{'fast/' if tier == 'fast' else ''}image-to-video")
+            mode = "plain"
+        else:
+            endpoint = (f"blackforestlabs/flux-3.1/"
+                        f"{'fast/' if tier == 'fast' else ''}text-to-video")
+            mode = "plain"
+
+        secs = int(duration) if duration != "auto" else 8
+        rate = _FLUX31V_RATE.get(tier, _FLUX31V_RATE["standard"])[mode].get(
+            resolution, 0.12)
+        tail = " (auto: оценка по 8 с)" if duration == "auto" else ""
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${rate * secs:.2f} "
+              f"({secs} с, {resolution}, {tier}{tail})")
+        result = _run_request(endpoint, args, est_seconds=secs * 15 + 90) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        if result.get("seed") is not None:
+            print(f"[fal] seed: {result['seed']}")
+        return _finish(video["url"], "flux31_video")
+
+
 NODE_CLASS_MAPPINGS = {
+    "Flux31Video_fal": Flux31Video,
     "Veo31Video_fal": Veo31Video,
     "GeminiOmniVideo_fal": GeminiOmniVideo,
     "Flux3MaxVideo_fal": Flux3MaxVideo,
@@ -8896,6 +9047,7 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "Flux31Video_fal": "FLUX 3.1 Video (fal)",
     "Veo31Video_fal": "Veo 3.1 Video (fal)",
     "GeminiOmniVideo_fal": "Gemini Omni Flash 1.2 Video (fal)",
     "Flux3MaxVideo_fal": "FLUX 3 Max Video (fal)",
