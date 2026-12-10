@@ -406,6 +406,46 @@ const CALCS = {
     const secs = v.duration > 0 ? v.duration : 8;
     return `≈ ${fmt(rate * secs)}${v.duration > 0 ? "" : "+"}`;
   },
+  // Happy Wan: $/с по разрешению, prime дороже
+  HappyWanVideo_fal: (v) => {
+    const rate = v.tier === "prime"
+      ? { "480p": 0.068, "720p": 0.14, "1080p": 0.28 }
+      : { "480p": 0.05, "720p": 0.10, "1080p": 0.20 };
+    const secs = v.duration > 0 ? v.duration : 5;
+    return `≈ ${fmt((rate[v.resolution] ?? 0.10) * secs)}${v.duration > 0 ? "" : "+"}`;
+  },
+  NanoBanana3_fal: (v) => {
+    const per = { "1K": 0.0395, "2K": 0.0593, "4K": 0.1334, "8K": 0.4002 }[v.resolution] ?? 0.0395;
+    return `≈ ${fmt(per * (v.num_images || 1))}`;
+  },
+  Flux3KleinGenerate_fal: (v) => {
+    const px = (v.custom_width > 0 && v.custom_height > 0)
+      ? v.custom_width * v.custom_height
+      : (GPT_PRESET_PX[v.image_size] || 1024 * 1024);
+    const per = px > 2100000 ? 0.036 : px > 1200000 ? 0.014 : px > 620000 ? 0.011 : 0.009;
+    return `≈ ${fmt(per * (v.num_images || 1))}`;
+  },
+  BirefNetV2_fal: () => `≈ ${fmt(0.0006 * 3)}–${fmt(0.0006 * 8)}`,
+  ImageOutpaint_fal: (v) => {
+    const w = 1024 + (v.expand_left || 0) + (v.expand_right || 0);
+    const h = 1024 + (v.expand_top || 0) + (v.expand_bottom || 0);
+    return `≈ ${fmt(0.035 * (w * h) / 1e6)}`;
+  },
+  RecraftCrispUpscale_fal: () => "$0.004",
+  Flux2Klein9B_fal: (v) => {
+    const px = (v.custom_width > 0 && v.custom_height > 0)
+      ? v.custom_width * v.custom_height
+      : (GPT_PRESET_PX[v.image_size] || 1024 * 1024);
+    return `≈ ${fmt(0.009 * px / 1e6 * (v.num_images || 1))}+`;
+  },
+  ZImageTurbo_fal: (v) => {
+    const px = (v.custom_width > 0 && v.custom_height > 0)
+      ? v.custom_width * v.custom_height
+      : (GPT_PRESET_PX[v.image_size] || 1024 * 1024);
+    let c = 0.005 * px / 1e6 * (v.num_images || 1);
+    if (v.enable_prompt_expansion) c += 0.0025;
+    return `≈ ${fmt(c)}`;
+  },
 };
 
 // Стартовый размер нод с длинным промптом: многострочные виджеты в ComfyUI

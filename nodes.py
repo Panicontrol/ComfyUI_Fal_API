@@ -7698,7 +7698,626 @@ class TopazSDRtoHDR:
         return res
 
 
+
+# ---------------------------------------------------------------------------
+# Happy Wan (Alibaba) — t2v / i2v, уровень prime
+# ---------------------------------------------------------------------------
+
+HAPPY_ASPECTS = ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
+_HAPPY_RATE = {"standard": {"480p": 0.05, "720p": 0.10, "1080p": 0.20},
+               "prime": {"480p": 0.068, "720p": 0.14, "1080p": 0.28}}
+
+
+class HappyWanVideo:
+    """Happy Wan (Alibaba) через fal — видео со звуком, 480p/720p/1080p.
+
+    Без картинки — text-to-video, с image — image-to-video (плюс end_image
+    как последний кадр). tier = prime — тот же набор для t2v, но быстрее и
+    дороже; image-to-video у prime нет.
+
+    duration = 0 — модель сама выберет длину по промпту; aspect_ratio =
+    adaptive подстраивается под вход. Цена: $0.05/0.10/0.20 за секунду
+    (prime: $0.068/0.14/0.28).
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "tier": (["standard", "prime"], {"default": "standard", "tooltip":
+                                                 "prime быстрее и дороже; только text-to-video"}),
+                "resolution": (["1080p", "720p", "480p"], {"default": "1080p"}),
+                "aspect_ratio": (HAPPY_ASPECTS, {"default": "adaptive"}),
+                "audio": ("BOOLEAN", {"default": True}),
+                "duration": ("INT", {"default": 5, "min": 0, "max": 30,
+                                     "tooltip": "0 = модель выберет сама"}),
+            },
+            "optional": {
+                "image": ("IMAGE", {"tooltip": "первый кадр (image-to-video)"}),
+                "end_image": ("IMAGE", {"tooltip": "последний кадр; нужен image"}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES + ("FLOAT",)
+    RETURN_NAMES = RETURN_NAMES + ("duration",)
+    FUNCTION = "generate"
+    CATEGORY = "fal/Wan"
+
+    def generate(self, prompt, tier="standard", resolution="1080p",
+                 aspect_ratio="adaptive", audio=True, duration=5,
+                 image=None, end_image=None):
+        _require_deps()
+        args = {"prompt": prompt, "resolution": resolution,
+                "aspect_ratio": aspect_ratio, "audio": bool(audio)}
+        if duration > 0:
+            args["duration"] = int(duration)
+        if image is not None:
+            if tier == "prime":
+                raise RuntimeError(
+                    "Happy Wan Prime работает только в text-to-video — убери image "
+                    "или выбери tier = standard.")
+            args["start_image_url"] = _upload_image_input(image, 1)[0]
+            if end_image is not None:
+                args["end_image_url"] = _upload_image_input(end_image, 1)[0]
+            endpoint = "alibaba/happy-wan/image-to-video"
+        elif tier == "prime":
+            endpoint = "alibaba/happy-wan/prime/text-to-video"
+        else:
+            endpoint = "alibaba/happy-wan/text-to-video"
+        secs = int(duration) if duration > 0 else 5
+        rate = _HAPPY_RATE[tier].get(resolution, 0.10)
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${rate * secs:.2f} "
+              f"({secs} с, {resolution}, {tier})")
+        result = _run_request(endpoint, args, est_seconds=secs * 8 + 90) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        real = result.get("duration")
+        return _finish(video["url"], "happy_wan") + (float(real or secs),)
+
+
+# ---------------------------------------------------------------------------
+# Nano Banana 3 (Google) — 1K–8K, слои SVG, веб-поиск
+# ---------------------------------------------------------------------------
+
+NB3_ASPECTS = ["auto", "21:9", "16:9", "3:2", "4:3", "5:4", "1:1", "4:5",
+               "3:4", "2:3", "9:16", "4:1", "1:4", "8:1", "1:8"]
+NB3_RES = ["1K", "2K", "4K", "8K"]
+# $ за картинку у fal (токены Google + наценка fal), по разрешению
+_NB3_PRICE = {"1K": 0.0395, "2K": 0.0593, "4K": 0.1334, "8K": 0.4002}
+
+
+class NanoBanana3:
+    """Nano Banana 3 (Google) через fal. Без картинок — text-to-image, с
+    images_batch / image_1..4 / extra_image_urls — edit (до 14 референсов,
+    ссылки в промпте по порядку). До 8K, экстремальные пропорции 8:1 и 1:8,
+    прозрачный фон, веб- и графический поиск для актуальных данных.
+
+    thinking_level управляет размышлением до генерации: minimal дешевле,
+    high помогает сложным композициям (4K и 8K на high могут считаться
+    несколько минут). В edit можно подключить mask (белое = править), видео
+    (video_url) и PDF (pdf_url) как контекст.
+
+    Цена токенная: ≈$0.040 (1K), $0.059 (2K), $0.133 (4K), $0.400 (8K).
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "resolution": (NB3_RES, {"default": "1K"}),
+                "aspect_ratio": (NB3_ASPECTS, {"default": "auto"}),
+                "thinking_level": (["medium", "minimal", "high"], {"default": "medium"}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 4}),
+                "background": (["auto", "opaque", "transparent"], {"default": "auto",
+                                                                   "tooltip": "transparent требует png"}),
+            },
+            "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс"}),
+                "image_1": ("IMAGE",), "image_2": ("IMAGE",),
+                "image_3": ("IMAGE",), "image_4": ("IMAGE",),
+                "extra_image_urls": ("STRING", {"multiline": True, "default": ""}),
+                "mask": ("MASK", {"tooltip": "белое = область правки (только edit)"}),
+                "video_url": ("STRING", {"default": "", "tooltip": "видео как контекст (edit)"}),
+                "pdf_url": ("STRING", {"default": "", "tooltip": "PDF как контекст (edit)"}),
+                "system_prompt": ("STRING", {"multiline": True, "default": ""}),
+                "enable_web_search": ("BOOLEAN", {"default": False}),
+                "enable_image_search": ("BOOLEAN", {"default": False}),
+                "safety_tolerance": (["4", "1", "2", "3", "5", "6"], {"default": "4"}),
+                "output_format": (["png", "jpeg", "webp"], {"default": "png"}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK", "STRING", "STRING")
+    RETURN_NAMES = ("images", "alpha", "image_urls", "description")
+    FUNCTION = "generate"
+    CATEGORY = "fal/Nano Banana"
+
+    def generate(self, prompt, resolution="1K", aspect_ratio="auto",
+                 thinking_level="medium", num_images=1, background="auto",
+                 images_batch=None, image_1=None, image_2=None, image_3=None,
+                 image_4=None, extra_image_urls="", mask=None, video_url="",
+                 pdf_url="", system_prompt="", enable_web_search=False,
+                 enable_image_search=False, safety_tolerance="4",
+                 output_format="png", seed=-1):
+        _require_deps()
+        urls = (_upload_image_input(images_batch, 14)
+                if images_batch is not None else [])
+        for img in (image_1, image_2, image_3, image_4):
+            if img is not None and len(urls) < 14:
+                urls += _upload_image_input(img, 14 - len(urls))
+        urls += _resolve_media_list(extra_image_urls, 14 - len(urls))
+        if background == "transparent" and output_format == "jpeg":
+            print("[fal nano-banana-3] jpeg не умеет прозрачность — ставлю png")
+            output_format = "png"
+
+        args = {
+            "prompt": prompt,
+            "resolution": resolution,
+            "aspect_ratio": aspect_ratio,
+            "thinking_level": thinking_level,
+            "num_images": num_images,
+            "background": background,
+            "safety_tolerance": safety_tolerance,
+            "output_format": output_format,
+        }
+        if system_prompt.strip():
+            args["system_prompt"] = system_prompt
+        if enable_web_search:
+            args["enable_web_search"] = True
+        if enable_image_search:
+            args["enable_image_search"] = True
+        _seed_arg(args, seed)
+        if mask is not None and not urls:
+            raise RuntimeError(
+                "Nano Banana 3: маска задаёт область правки у первой картинки — "
+                "подключи картинку (image_1 или images_batch).")
+        editing = bool(urls or video_url.strip() or pdf_url.strip())
+        if editing:
+            if urls:
+                args["image_urls"] = urls
+            if mask is not None:
+                args["mask_url"] = _mask_to_url(mask)
+            if video_url.strip():
+                args["video_url"] = video_url.strip()
+            if pdf_url.strip():
+                args["pdf_url"] = pdf_url.strip()
+            endpoint = "google/nano-banana-3/edit"
+        else:
+            endpoint = "google/nano-banana-3"
+        per = _NB3_PRICE.get(resolution, 0.0395)
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${per * num_images:.3f} "
+              f"({num_images} шт, {resolution}, референсов: {len(urls)})")
+        result = _run_request(endpoint, args, est_seconds=60 * num_images) or {}
+        img_urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not img_urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        usage = result.get("usage") or {}
+        if usage:
+            print(f"[fal {endpoint}] токены: {json.dumps(usage, ensure_ascii=False)[:200]}")
+        images, alpha = _download_images_rgba(img_urls)
+        return images, alpha, "\n".join(img_urls), result.get("description") or ""
+
+
+# ---------------------------------------------------------------------------
+# FLUX.3 Klein — text-to-image (правка живёт в Flux3KleinEdit)
+# ---------------------------------------------------------------------------
+
+_KLEIN3_PRICE = [("square_hd", 0.009), ("square", 0.009),
+                 ("landscape_4_3", 0.009), ("portrait_4_3", 0.009),
+                 ("landscape_16_9", 0.009), ("portrait_16_9", 0.009)]
+
+
+class Flux3KleinGenerate:
+    """FLUX.3 Klein (Black Forest Labs) text-to-image. Модель обучена на
+    подробных подписях: описывай кадр, свет, стиль. bounding_boxes — JSON
+    раскладка объектов по боксам (доли 0–1). Сторона кадра 256–4096 px
+    (нативные 4K). Цена $0.008–0.036 за картинку в зависимости от размера.
+
+    Для правки по референсам — нода FLUX.3 Klein Edit.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "image_size": (IMG_SIZES, {"default": "square_hd"}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 4}),
+            },
+            "optional": {
+                "custom_width": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 16}),
+                "custom_height": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 16}),
+                "bounding_boxes": ("STRING", {"multiline": True, "default": "",
+                                              "tooltip": "JSON-список: description + box {x_min,y_min,x_max,y_max} 0–1"}),
+                "enable_prompt_expansion": ("BOOLEAN", {"default": True}),
+                "output_format": (["png", "jpeg", "webp"], {"default": "png"}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
+    RETURN_NAMES = ("images", "image_urls", "prompt")
+    FUNCTION = "generate"
+    CATEGORY = "fal/FLUX"
+
+    def generate(self, prompt, image_size="square_hd", num_images=1,
+                 custom_width=0, custom_height=0, bounding_boxes="",
+                 enable_prompt_expansion=True, output_format="png", seed=-1):
+        _require_deps()
+        if not prompt.strip():
+            raise RuntimeError("FLUX.3 Klein: нужен prompt.")
+        args = {"prompt": prompt, "num_images": num_images,
+                "enable_prompt_expansion": bool(enable_prompt_expansion),
+                "output_format": output_format}
+        if custom_width > 0 and custom_height > 0:
+            w = max(256, min(4096, (custom_width // 16) * 16))
+            h = max(256, min(4096, (custom_height // 16) * 16))
+            if (w, h) != (custom_width, custom_height):
+                print(f"[fal flux-3-klein] размер поправлен на {w}x{h} "
+                      f"(сторона 256–4096, кратна 16)")
+            args["image_size"] = {"width": w, "height": h}
+            px = w * h
+        else:
+            args["image_size"] = image_size
+            px = _PRESET_PX.get(image_size, 1024 * 1024)
+        if bounding_boxes.strip():
+            try:
+                boxes = json.loads(bounding_boxes)
+            except ValueError as e:
+                raise RuntimeError(f"bounding_boxes — не JSON: {e}") from e
+            args["bounding_boxes"] = boxes if isinstance(boxes, list) else [boxes]
+        _seed_arg(args, seed)
+        per = 0.036 if px > 2_100_000 else (0.014 if px > 1_200_000 else 0.009)
+        print(f"[fal blackforestlabs/flux-3/klein/text-to-image] ориентировочно: "
+              f"~${per * num_images:.3f} ({num_images} шт, {px/1e6:.1f} МП)")
+        result = _run_request("blackforestlabs/flux-3/klein/text-to-image", args,
+                              est_seconds=20 * num_images) or {}
+        img_urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not img_urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        if result.get("seed") is not None:
+            print(f"[fal] seed: {result['seed']}")
+        return (_download_images_as_tensor(img_urls), "\n".join(img_urls),
+                result.get("prompt") or "")
+
+
+# ---------------------------------------------------------------------------
+# BiRefNet v2 — вырезание фона
+# ---------------------------------------------------------------------------
+
+BIREFNET_MODELS = ["General Use (Light)", "General Use (Light 2K)",
+                   "General Use (Heavy)", "Matting", "Portrait",
+                   "General Use (Dynamic)"]
+BIREFNET_RES = ["1024x1024", "2048x2048", "2304x2304"]
+
+
+class BirefNetV2:
+    """BiRefNet v2 — вырезание фона и сегментация. Возвращает картинку с
+    прозрачным фоном (выход alpha, 1 = прозрачно) и, если включить
+    output_mask, отдельную маску (1 = объект).
+
+    model: General Use (Light) — обычные фото, Light 2K — крупные картинки,
+    Heavy — сложные края, Matting — волосы и шерсть, Portrait — люди,
+    Dynamic — универсальный. operating_resolution повышает точность на
+    крупных источниках. Цена $0.000575 за секунду вычислений.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "model": (BIREFNET_MODELS, {"default": BIREFNET_MODELS[0]}),
+                "operating_resolution": (BIREFNET_RES, {"default": "1024x1024"}),
+            },
+            "optional": {
+                "refine_foreground": ("BOOLEAN", {"default": True}),
+                "output_mask": ("BOOLEAN", {"default": True, "tooltip":
+                                            "вернуть маску объекта отдельным выходом"}),
+                "output_format": (["png", "webp", "gif"], {"default": "png"}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK", "MASK", "STRING")
+    RETURN_NAMES = ("image", "alpha", "mask", "image_url")
+    FUNCTION = "remove"
+    CATEGORY = "fal/Segmentation"
+
+    def remove(self, image, model=BIREFNET_MODELS[0],
+               operating_resolution="1024x1024", refine_foreground=True,
+               output_mask=True, output_format="png"):
+        _require_deps()
+        url = _upload_image_input(image, 1)[0]
+        args = {"image_url": url, "model": model,
+                "operating_resolution": operating_resolution,
+                "refine_foreground": bool(refine_foreground),
+                "output_mask": bool(output_mask),
+                "output_format": output_format}
+        print(f"[fal fal-ai/birefnet/v2] {model}, {operating_resolution}, "
+              f"~$0.0006/с вычислений")
+        result = _run_request("fal-ai/birefnet/v2", args, est_seconds=20) or {}
+        img = (result.get("image") or {}).get("url")
+        if not img:
+            raise RuntimeError(f"fal не вернул изображение: {result}")
+        images, alpha = _download_images_rgba([img])
+        mask = alpha.clone()
+        m_url = (result.get("mask_image") or {}).get("url")
+        if output_mask and m_url:
+            try:
+                import torch
+                data = _download_bytes(m_url)
+                pil = Image.open(io.BytesIO(data)).convert("L")
+                arr = np.asarray(pil).astype(np.float32) / 255.0
+                mask = torch.from_numpy(1.0 - arr)[None]   # 1 = объект
+            except Exception as e:
+                print(f"[fal birefnet] маску не удалось скачать ({type(e).__name__}), "
+                      f"использую альфу вырезанной картинки")
+        return images, alpha, mask, img
+
+
+# ---------------------------------------------------------------------------
+# Image Outpaint — дорисовка за границами кадра
+# ---------------------------------------------------------------------------
+
+class ImageOutpaint:
+    """Image Outpaint — расширение кадра за границы. Задайте поля в пикселях
+    (0–700 на сторону) и/или zoom_out_percentage: кадр уменьшается на этот
+    процент, а пустое место дорисовывается (только новые области). prompt
+    направляет дорисовку. Цена ≈$0.035 за мегапиксель результата.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "expand_left": ("INT", {"default": 0, "min": 0, "max": 700, "step": 16}),
+                "expand_right": ("INT", {"default": 0, "min": 0, "max": 700, "step": 16}),
+                "expand_top": ("INT", {"default": 0, "min": 0, "max": 700, "step": 16}),
+                "expand_bottom": ("INT", {"default": 0, "min": 0, "max": 700, "step": 16}),
+                "zoom_out_percentage": ("FLOAT", {"default": 0.0, "min": 0.0,
+                                                  "max": 90.0, "step": 1.0}),
+            },
+            "optional": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 4}),
+                "output_format": (["png", "jpeg", "webp"], {"default": "png"}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "image_urls")
+    FUNCTION = "run"
+    CATEGORY = "fal/Image"
+
+    def run(self, image, expand_left=0, expand_right=0, expand_top=0,
+            expand_bottom=0, zoom_out_percentage=0.0, prompt="",
+            num_images=1, output_format="png", seed=-1):
+        _require_deps()
+        if not any((expand_left, expand_right, expand_top, expand_bottom))                 and zoom_out_percentage <= 0:
+            raise RuntimeError(
+                "Image Outpaint: задай expand_* в пикселях или zoom_out_percentage.")
+        h, w = int(image.shape[1]), int(image.shape[2])
+        out_w = w + expand_left + expand_right
+        out_h = h + expand_top + expand_bottom
+        if zoom_out_percentage > 0:
+            k = 1 + zoom_out_percentage / 100.0
+            out_w, out_h = int(w * k), int(h * k)
+        args = {"image_url": _upload_image_input(image, 1)[0],
+                "expand_left": int(expand_left), "expand_right": int(expand_right),
+                "expand_top": int(expand_top), "expand_bottom": int(expand_bottom),
+                "zoom_out_percentage": float(zoom_out_percentage),
+                "num_images": int(num_images), "output_format": output_format}
+        if prompt.strip():
+            args["prompt"] = prompt
+        _seed_arg(args, seed)
+        mp = out_w * out_h / 1e6
+        print(f"[fal fal-ai/image-apps-v2/outpaint] {w}x{h} -> ~{out_w}x{out_h} "
+              f"({mp:.1f} МП), ориентировочно ~${0.035 * mp * num_images:.3f}")
+        result = _run_request("fal-ai/image-apps-v2/outpaint", args, est_seconds=40) or {}
+        urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        return _download_images_as_tensor(urls), "\n".join(urls)
+
+
+# ---------------------------------------------------------------------------
+# Recraft Crisp Upscale — фиксированная цена за картинку
+# ---------------------------------------------------------------------------
+
+class RecraftCrispUpscale:
+    """Recraft Crisp Upscale — увеличение с проработкой мелких деталей и лиц.
+    Фактор не задаётся: модель сама выбирает увеличение. Вход должен быть PNG,
+    поэтому JPEG/WebP входы нода пересохраняет в PNG. $0.004 за картинку
+    независимо от размера результата.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"image": ("IMAGE",)}}
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("image", "image_url")
+    FUNCTION = "upscale"
+    CATEGORY = "fal/Upscale"
+
+    def upscale(self, image):
+        _require_deps()
+        pils = _tensor_batch_to_pil(image)
+        if not pils:
+            raise RuntimeError("Recraft Crisp Upscale: пустой IMAGE-вход.")
+        img = pils[0]
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGB")
+        print(f"[fal fal-ai/recraft/upscale/crisp] {img.size[0]}x{img.size[1]}, "
+              f"ориентировочно ~$0.004")
+        url = _upload_pil(img)
+        result = _run_request("fal-ai/recraft/upscale/crisp",
+                              {"image_url": url}, est_seconds=40) or {}
+        out = (result.get("image") or {}).get("url")
+        if not out:
+            raise RuntimeError(f"fal не вернул изображение: {result}")
+        return _download_single_image(out), out
+
+
+# ---------------------------------------------------------------------------
+# FLUX.2 [klein] 9B — t2i и edit (до 4 референсов)
+# ---------------------------------------------------------------------------
+
+class Flux2Klein9B:
+    """FLUX.2 [klein] 9B (Black Forest Labs) через fal. Без картинок —
+    text-to-image, с images_batch / image_1..4 / extra_image_urls — edit
+    (до 4 референсов). Шагов инференса 4–8: больше — качественнее и дольше.
+    Цена $0.009 за мегапиксель входа и выхода (t2i), $0.011 у edit.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "image_size": (IMG_SIZES, {"default": "landscape_4_3"}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 4}),
+                "num_inference_steps": ("INT", {"default": 4, "min": 4, "max": 8}),
+            },
+            "optional": {
+                "images_batch": ("IMAGE", {"tooltip": "батч: каждый кадр — отдельный референс"}),
+                "image_1": ("IMAGE",), "image_2": ("IMAGE",),
+                "image_3": ("IMAGE",), "image_4": ("IMAGE",),
+                "extra_image_urls": ("STRING", {"multiline": True, "default": ""}),
+                "custom_width": ("INT", {"default": 0, "min": 0, "max": 2048, "step": 16}),
+                "custom_height": ("INT", {"default": 0, "min": 0, "max": 2048, "step": 16}),
+                "output_format": (["png", "jpeg", "webp"], {"default": "png"}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
+    RETURN_NAMES = ("images", "image_urls", "prompt")
+    FUNCTION = "generate"
+    CATEGORY = "fal/FLUX"
+
+    def generate(self, prompt, image_size="landscape_4_3", num_images=1,
+                 num_inference_steps=4, images_batch=None, image_1=None,
+                 image_2=None, image_3=None, image_4=None, extra_image_urls="",
+                 custom_width=0, custom_height=0, output_format="png", seed=-1):
+        _require_deps()
+        urls = (_upload_image_input(images_batch, 4)
+                if images_batch is not None else [])
+        for img in (image_1, image_2, image_3, image_4):
+            if img is not None and len(urls) < 4:
+                urls += _upload_image_input(img, 4 - len(urls))
+        urls += _resolve_media_list(extra_image_urls, 4 - len(urls))
+        args = {"prompt": prompt, "num_images": num_images,
+                "num_inference_steps": int(num_inference_steps),
+                "output_format": output_format}
+        if custom_width > 0 and custom_height > 0:
+            args["image_size"] = {"width": custom_width, "height": custom_height}
+            px = custom_width * custom_height
+        else:
+            args["image_size"] = image_size
+            px = _PRESET_PX.get(image_size, 1024 * 1024)
+        _seed_arg(args, seed)
+        if urls:
+            args["image_urls"] = urls
+            endpoint = "fal-ai/flux-2/klein/9b/edit"
+            cost = 0.011 * (px + len(urls) * 1024 * 1024) / 1e6 * num_images
+        else:
+            endpoint = "fal-ai/flux-2/klein/9b"
+            cost = 0.009 * px / 1e6 * num_images
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${cost:.4f} "
+              f"({num_images} шт, референсов: {len(urls)})")
+        result = _run_request(endpoint, args, est_seconds=15 * num_images) or {}
+        img_urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not img_urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        if result.get("seed") is not None:
+            print(f"[fal] seed: {result['seed']}")
+        return (_download_images_as_tensor(img_urls), "\n".join(img_urls),
+                result.get("prompt") or "")
+
+
+# ---------------------------------------------------------------------------
+# Z-Image Turbo — 6B text-to-image, $0.005 за мегапиксель
+# ---------------------------------------------------------------------------
+
+class ZImageTurbo:
+    """Z-Image Turbo (Tongyi-MAI) — 6B text-to-image, 1–8 шагов инференса.
+    acceleration = high ускоряет за счёт качества, none — максимальное
+    качество. enable_prompt_expansion дописывает подробности (+$0.0025 за
+    запрос). $0.005 за мегапиксель результата.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "image_size": (IMG_SIZES, {"default": "landscape_4_3"}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 4}),
+                "num_inference_steps": ("INT", {"default": 8, "min": 1, "max": 8}),
+                "acceleration": (["regular", "none", "high"], {"default": "regular"}),
+            },
+            "optional": {
+                "custom_width": ("INT", {"default": 0, "min": 0, "max": 2048, "step": 16}),
+                "custom_height": ("INT", {"default": 0, "min": 0, "max": 2048, "step": 16}),
+                "enable_prompt_expansion": ("BOOLEAN", {"default": False, "tooltip":
+                                                        "+$0.0025 за запрос"}),
+                "output_format": (["png", "jpeg", "webp"], {"default": "png"}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "image_urls")
+    FUNCTION = "generate"
+    CATEGORY = "fal/Z-Image"
+
+    def generate(self, prompt, image_size="landscape_4_3", num_images=1,
+                 num_inference_steps=8, acceleration="regular",
+                 custom_width=0, custom_height=0, enable_prompt_expansion=False,
+                 output_format="png", seed=-1):
+        _require_deps()
+        args = {"prompt": prompt, "num_images": num_images,
+                "num_inference_steps": int(num_inference_steps),
+                "acceleration": acceleration, "output_format": output_format,
+                "enable_prompt_expansion": bool(enable_prompt_expansion)}
+        if custom_width > 0 and custom_height > 0:
+            args["image_size"] = {"width": custom_width, "height": custom_height}
+            px = custom_width * custom_height
+        else:
+            args["image_size"] = image_size
+            px = _PRESET_PX.get(image_size, 1024 * 1024)
+        _seed_arg(args, seed)
+        cost = 0.005 * px / 1e6 * num_images
+        if enable_prompt_expansion:
+            cost += 0.0025
+        print(f"[fal fal-ai/z-image/turbo] ориентировочная стоимость: ~${cost:.4f} "
+              f"({num_images} шт, {px/1e6:.1f} МП, {num_inference_steps} шагов)")
+        result = _run_request("fal-ai/z-image/turbo", args,
+                              est_seconds=10 * num_images) or {}
+        img_urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not img_urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        if result.get("seed") is not None:
+            print(f"[fal] seed: {result['seed']}")
+        return _download_images_as_tensor(img_urls), "\n".join(img_urls)
+
+
 NODE_CLASS_MAPPINGS = {
+    "HappyWanVideo_fal": HappyWanVideo,
+    "NanoBanana3_fal": NanoBanana3,
+    "Flux3KleinGenerate_fal": Flux3KleinGenerate,
+    "BirefNetV2_fal": BirefNetV2,
+    "ImageOutpaint_fal": ImageOutpaint,
+    "RecraftCrispUpscale_fal": RecraftCrispUpscale,
+    "Flux2Klein9B_fal": Flux2Klein9B,
+    "ZImageTurbo_fal": ZImageTurbo,
     "Seedance2TextToVideo_fal": Seedance2TextToVideo,
     "Seedance2ImageToVideo_fal": Seedance2ImageToVideo,
     "Seedance2ReferenceToVideo_fal": Seedance2ReferenceToVideo,
@@ -7757,6 +8376,14 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "HappyWanVideo_fal": "Happy Wan Video (fal)",
+    "NanoBanana3_fal": "Nano Banana 3 (fal)",
+    "Flux3KleinGenerate_fal": "FLUX.3 Klein (fal)",
+    "BirefNetV2_fal": "BiRefNet v2 Background Removal (fal)",
+    "ImageOutpaint_fal": "Image Outpaint (fal)",
+    "RecraftCrispUpscale_fal": "Recraft Crisp Upscale (fal)",
+    "Flux2Klein9B_fal": "FLUX.2 klein 9B (fal)",
+    "ZImageTurbo_fal": "Z-Image Turbo (fal)",
     "Seedance2TextToVideo_fal": "Seedance 2.0 Text-to-Video (fal)",
     "Seedance2ImageToVideo_fal": "Seedance 2.0 Image-to-Video (fal)",
     "Seedance2ReferenceToVideo_fal": "Seedance 2.0 Reference-to-Video (fal)",
