@@ -7700,24 +7700,29 @@ class TopazSDRtoHDR:
 
 
 # ---------------------------------------------------------------------------
-# Happy Wan (Alibaba) — t2v / i2v, уровень prime
+# Happy Wan (Alibaba) — t2v, i2v, reference, edit и extend; уровни standard/prime
 # ---------------------------------------------------------------------------
 
 HAPPY_ASPECTS = ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
+# $ за секунду выхода; входное видео у edit/extend — по тарифу ×0.6
 _HAPPY_RATE = {"standard": {"480p": 0.05, "720p": 0.10, "1080p": 0.20},
                "prime": {"480p": 0.068, "720p": 0.14, "1080p": 0.28}}
 
 
 class HappyWanVideo:
     """Happy Wan (Alibaba) через fal — видео со звуком, 480p/720p/1080p.
+    Задача выбирается виджетами tier и task:
 
-    Без картинки — text-to-video, с image — image-to-video (плюс end_image
-    как последний кадр). tier = prime — тот же набор для t2v, но быстрее и
-    дороже; image-to-video у prime нет.
+    • generate — без медиа text-to-video, с image — image-to-video
+      (плюс end_image как последний кадр);
+    • reference (только prime) — до 50 картинок, 10 видео и 10 аудио;
+    • edit (только prime) — правка исходного ролика по промпту;
+    • extend (только prime) — продолжение ролика; результат — только новый
+      сегмент.
 
-    duration = 0 — модель сама выберет длину по промпту; aspect_ratio =
-    adaptive подстраивается под вход. Цена: $0.05/0.10/0.20 за секунду
-    (prime: $0.068/0.14/0.28).
+    duration = 0 — модель выберет саму длину; у prime до 45 с. Цена
+    $0.05/0.10/0.20 за секунду (prime $0.068/0.14/0.28); у edit и extend
+    оплачивается и длительность исходного ролика по тарифу ×0.6.
     """
 
     @classmethod
@@ -7726,16 +7731,29 @@ class HappyWanVideo:
             "required": {
                 "prompt": ("STRING", {"multiline": True, "default": ""}),
                 "tier": (["standard", "prime"], {"default": "standard", "tooltip":
-                                                 "prime быстрее и дороже; только text-to-video"}),
+                                                 "prime: i2v с последним кадром, reference, edit, extend; дороже"}),
+                "task": (["generate", "reference", "edit", "extend"], {
+                    "default": "generate",
+                    "tooltip": "reference/edit/extend доступны только у prime"}),
                 "resolution": (["1080p", "720p", "480p"], {"default": "1080p"}),
                 "aspect_ratio": (HAPPY_ASPECTS, {"default": "adaptive"}),
                 "audio": ("BOOLEAN", {"default": True}),
-                "duration": ("INT", {"default": 5, "min": 0, "max": 30,
+                "duration": ("INT", {"default": 5, "min": 0, "max": 45,
                                      "tooltip": "0 = модель выберет сама"}),
             },
             "optional": {
                 "image": ("IMAGE", {"tooltip": "первый кадр (image-to-video)"}),
                 "end_image": ("IMAGE", {"tooltip": "последний кадр; нужен image"}),
+                "images_batch": ("IMAGE", {"tooltip":
+                                           "батч референсов (reference): каждый кадр — отдельный референс"}),
+                "reference_1": ("IMAGE",), "reference_2": ("IMAGE",),
+                "reference_3": ("IMAGE",), "reference_4": ("IMAGE",),
+                "reference_urls": ("STRING", {"multiline": True, "default": ""}),
+                "reference_video_1": ("VIDEO",),
+                "reference_video_urls": ("STRING", {"multiline": True, "default": ""}),
+                "reference_audio_1": ("AUDIO",),
+                "reference_audio_urls": ("STRING", {"multiline": True, "default": ""}),
+                "source_video": ("VIDEO", {"tooltip": "исходник для edit / extend"}),
             },
         }
 
@@ -7744,32 +7762,92 @@ class HappyWanVideo:
     FUNCTION = "generate"
     CATEGORY = "fal/Wan"
 
-    def generate(self, prompt, tier="standard", resolution="1080p",
-                 aspect_ratio="adaptive", audio=True, duration=5,
-                 image=None, end_image=None):
+    def generate(self, prompt, tier="standard", task="generate", resolution="1080p",
+                 aspect_ratio="adaptive", audio=True, duration=5, image=None,
+                 end_image=None, images_batch=None, reference_1=None,
+                 reference_2=None, reference_3=None, reference_4=None,
+                 reference_urls="", reference_video_1=None,
+                 reference_video_urls="", reference_audio_1=None,
+                 reference_audio_urls="", source_video=None):
         _require_deps()
+        prime = tier == "prime"
+        if task != "generate" and not prime:
+            raise RuntimeError(
+                f"Happy Wan: task = {task} есть только у prime — переключи tier "
+                f"на prime или верни task = generate.")
+        if task in ("edit", "extend") and source_video is None:
+            raise RuntimeError(
+                f"Happy Wan {task}: подключи исходный ролик в source_video.")
+        if task == "generate" and end_image is not None and not prime:
+            raise RuntimeError(
+                "Happy Wan standard: последний кадр (end_image) есть только у "
+                "prime — убери его или переключи tier.")
+        if end_image is not None and image is None:
+            raise RuntimeError("Happy Wan: end_image работает только вместе с image.")
+
         args = {"prompt": prompt, "resolution": resolution,
                 "aspect_ratio": aspect_ratio, "audio": bool(audio)}
         if duration > 0:
             args["duration"] = int(duration)
-        if image is not None:
-            if tier == "prime":
+
+        input_secs = 0.0
+        if task in ("edit", "extend"):
+            url, dur, _, _, _ = _upload_video_input_ex(
+                source_video, label="исходник", min_duration=0.0)
+            args["video_url"] = url
+            input_secs = dur or 0.0
+            endpoint = f"alibaba/happy-wan/prime/{'edit' if task == 'edit' else 'extend'}-video"
+        elif task == "reference":
+            img_refs = (_upload_image_input(images_batch, 50)
+                        if images_batch is not None else [])
+            for r in (reference_1, reference_2, reference_3, reference_4):
+                if r is not None and len(img_refs) < 50:
+                    img_refs += _upload_image_input(r, 50 - len(img_refs))
+            img_refs += _resolve_media_list(reference_urls, 50 - len(img_refs))
+            vid_refs, vid_secs = [], 0.0
+            if reference_video_1 is not None:
+                vurl, vdur, _, _, _ = _upload_video_input_ex(
+                    reference_video_1, label="видео-референс", min_duration=0.0)
+                vid_refs.append(vurl)
+                vid_secs += vdur or 0.0
+            vid_refs += _resolve_media_list(reference_video_urls, 10 - len(vid_refs))
+            aud_refs = []
+            if reference_audio_1 is not None:
+                aud_refs.append(_upload_audio_input(reference_audio_1))
+            aud_refs += _resolve_media_list(reference_audio_urls, 10 - len(aud_refs))
+            if not (img_refs or vid_refs or aud_refs):
                 raise RuntimeError(
-                    "Happy Wan Prime работает только в text-to-video — убери image "
-                    "или выбери tier = standard.")
+                    "Happy Wan reference: подключи хотя бы один референс — картинку, "
+                    "видео или аудио.")
+            if vid_secs > 45.05:
+                raise RuntimeError(
+                    f"Happy Wan reference: видео-референсы суммарно {vid_secs:.1f} с — "
+                    f"лимит 45 с.")
+            if img_refs:
+                args["reference_image_urls"] = img_refs
+            if vid_refs:
+                args["reference_video_urls"] = vid_refs
+            if aud_refs:
+                args["reference_audio_urls"] = aud_refs
+            input_secs = vid_secs
+            endpoint = "alibaba/happy-wan/prime/reference-to-video"
+            print(f"[fal happy-wan] референсы: {len(img_refs)} картинок / "
+                  f"{len(vid_refs)} видео / {len(aud_refs)} аудио")
+        elif image is not None:
             args["start_image_url"] = _upload_image_input(image, 1)[0]
             if end_image is not None:
                 args["end_image_url"] = _upload_image_input(end_image, 1)[0]
-            endpoint = "alibaba/happy-wan/image-to-video"
-        elif tier == "prime":
-            endpoint = "alibaba/happy-wan/prime/text-to-video"
+            endpoint = f"alibaba/happy-wan/{'prime/' if prime else ''}image-to-video"
         else:
-            endpoint = "alibaba/happy-wan/text-to-video"
+            endpoint = f"alibaba/happy-wan/{'prime/' if prime else ''}text-to-video"
+
         secs = int(duration) if duration > 0 else 5
-        rate = _HAPPY_RATE[tier].get(resolution, 0.10)
-        print(f"[fal {endpoint}] ориентировочная стоимость: ~${rate * secs:.2f} "
-              f"({secs} с, {resolution}, {tier})")
-        result = _run_request(endpoint, args, est_seconds=secs * 8 + 90) or {}
+        rate = _HAPPY_RATE["prime" if prime else "standard"].get(resolution, 0.10)
+        cost = rate * secs + rate * 0.6 * input_secs
+        tail = (f", вход {input_secs:.1f} с" if input_secs else "")
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${cost:.2f} "
+              f"({secs} с, {resolution}, {tier}{tail})")
+        result = _run_request(endpoint, args, est_seconds=secs * 8 + 120) or {}
         video = result.get("video") or {}
         if not video.get("url"):
             raise RuntimeError(f"fal не вернул видео: {result}")
@@ -8309,7 +8387,600 @@ class ZImageTurbo:
         return _download_images_as_tensor(img_urls), "\n".join(img_urls)
 
 
+
+# ---------------------------------------------------------------------------
+# Veo 3.1 (Google) — t2v и i2v, до 4K
+# ---------------------------------------------------------------------------
+
+VEO_DURATIONS = ["8s", "6s", "4s"]
+VEO_RES = ["720p", "1080p", "4k"]
+_VEO_RATE = {"720p": (0.20, 0.40), "1080p": (0.20, 0.40), "4k": (0.40, 0.60)}
+
+
+class Veo31Video:
+    """Veo 3.1 (Google) через fal. Без картинки — text-to-video, с image —
+    image-to-video (первый кадр). Длительность 4, 6 или 8 с, 720p/1080p/4K,
+    нативное аудио. negative_prompt и safety_tolerance (1 — строже всего)
+    работают на обеих ветках; auto_fix пытается починить промпт, который
+    заблокировала модерация.
+
+    4K — первое мейнстрим-видео с настоящим 4K. Цена за секунду: $0.20
+    (720p/1080p) без звука и $0.40 со звуком; 4K — $0.40 / $0.60.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "duration": (VEO_DURATIONS, {"default": "8s"}),
+                "resolution": (VEO_RES, {"default": "1080p"}),
+                "aspect_ratio": (["16:9", "9:16"], {"default": "16:9"}),
+                "generate_audio": ("BOOLEAN", {"default": True, "tooltip":
+                                               "звук удваивает цену"}),
+            },
+            "optional": {
+                "image": ("IMAGE", {"tooltip": "первый кадр (image-to-video)"}),
+                "negative_prompt": ("STRING", {"multiline": True, "default": ""}),
+                "safety_tolerance": (["4", "1", "2", "3", "5", "6"], {"default": "4"}),
+                "auto_fix": ("BOOLEAN", {"default": True, "tooltip":
+                                         "чинить промпт, если модерация отклонила"}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES
+    RETURN_NAMES = RETURN_NAMES
+    FUNCTION = "generate"
+    CATEGORY = "fal/Veo"
+
+    def generate(self, prompt, duration="8s", resolution="1080p",
+                 aspect_ratio="16:9", generate_audio=True, image=None,
+                 negative_prompt="", safety_tolerance="4", auto_fix=True, seed=-1):
+        _require_deps()
+        args = {"prompt": prompt, "duration": duration, "resolution": resolution,
+                "aspect_ratio": aspect_ratio, "generate_audio": bool(generate_audio),
+                "safety_tolerance": safety_tolerance, "auto_fix": bool(auto_fix)}
+        if negative_prompt.strip():
+            args["negative_prompt"] = negative_prompt
+        _seed_arg(args, seed)
+        if image is not None:
+            args["image_url"] = _upload_image_input(image, 1)[0]
+            endpoint = "fal-ai/veo3.1/image-to-video"
+        else:
+            endpoint = "fal-ai/veo3.1"
+        secs = int(duration.rstrip("s"))
+        no_audio, with_audio = _VEO_RATE.get(resolution, (0.20, 0.40))
+        per = with_audio if generate_audio else no_audio
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${per * secs:.2f} "
+              f"({secs} с, {resolution}, звук {'вкл' if generate_audio else 'выкл'})")
+        result = _run_request(endpoint, args, est_seconds=secs * 20 + 120) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        return _finish(video["url"], "veo31")
+
+
+# ---------------------------------------------------------------------------
+# Gemini Omni Flash 1.2 (Google) — t2v, i2v, reference, до 4K
+# ---------------------------------------------------------------------------
+
+OMNI_RES = ["720p", "1080p", "360p", "4k"]
+_OMNI_RATE = {"360p": 0.0273, "720p": 0.0819, "1080p": 0.1229, "4k": 0.2457}
+
+
+class GeminiOmniVideo:
+    """Gemini Omni Flash 1.2 (Google) через fal — видео до 15 с, 360p–4K,
+    нативное аудио включено. Без медиа — text-to-video; с image —
+    image-to-video (первый и, по желанию, последний кадр: при наличии
+    end_image длительность ограничена 10 с); с референсами — reference-to-video
+    (до 10 картинок и 3 видео до 15 с каждое).
+
+    Цена за секунду выхода: $0.0273 (360p), $0.0819 (720p), $0.1229 (1080p),
+    $0.2457 (4K). Токены текста и размышлений fal считает сверху.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "resolution": (OMNI_RES, {"default": "720p"}),
+                "aspect_ratio": (["16:9", "9:16"], {"default": "16:9"}),
+                "duration": ("INT", {"default": 8, "min": 1, "max": 15}),
+            },
+            "optional": {
+                "image": ("IMAGE", {"tooltip": "первый кадр (image-to-video)"}),
+                "end_image": ("IMAGE", {"tooltip": "последний кадр; тогда длина ≤10 с"}),
+                "images_batch": ("IMAGE", {"tooltip":
+                                           "батч референсов (reference-режим): каждый кадр — отдельный референс"}),
+                "reference_1": ("IMAGE",), "reference_2": ("IMAGE",),
+                "reference_3": ("IMAGE",), "reference_4": ("IMAGE",),
+                "reference_urls": ("STRING", {"multiline": True, "default": ""}),
+                "reference_video_1": ("VIDEO", {}),
+                "reference_video_urls": ("STRING", {"multiline": True, "default": ""}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES
+    RETURN_NAMES = RETURN_NAMES
+    FUNCTION = "generate"
+    CATEGORY = "fal/Gemini"
+
+    def generate(self, prompt, resolution="720p", aspect_ratio="16:9",
+                 duration=8, image=None, end_image=None, images_batch=None,
+                 reference_1=None, reference_2=None, reference_3=None,
+                 reference_4=None, reference_urls="", reference_video_1=None,
+                 reference_video_urls=""):
+        _require_deps()
+        img_refs = (_upload_image_input(images_batch, 10)
+                    if images_batch is not None else [])
+        for r in (reference_1, reference_2, reference_3, reference_4):
+            if r is not None and len(img_refs) < 10:
+                img_refs += _upload_image_input(r, 10 - len(img_refs))
+        img_refs += _resolve_media_list(reference_urls, 10 - len(img_refs))
+        vid_refs = []
+        if reference_video_1 is not None:
+            vurl, _, _, _, _ = _upload_video_input_ex(
+                reference_video_1, label="видео-референс", min_duration=0.0)
+            vid_refs.append(vurl)
+        vid_refs += _resolve_media_list(reference_video_urls, 3 - len(vid_refs))
+
+        args = {"prompt": prompt, "resolution": resolution,
+                "aspect_ratio": aspect_ratio, "duration": int(duration)}
+        if img_refs or vid_refs:
+            args["image_urls"] = img_refs
+            if vid_refs:
+                args["reference_video_urls"] = vid_refs
+            endpoint = "google/gemini-omni-flash/v1.2/reference-to-video"
+        elif image is not None:
+            args["image_url"] = _upload_image_input(image, 1)[0]
+            if end_image is not None:
+                if duration > 10:
+                    raise RuntimeError(
+                        "Gemini Omni: с end_image длительность не больше 10 с — "
+                        f"сейчас {duration}.")
+                args["end_image_url"] = _upload_image_input(end_image, 1)[0]
+            endpoint = "google/gemini-omni-flash/v1.2/image-to-video"
+        else:
+            if end_image is not None:
+                raise RuntimeError(
+                    "Gemini Omni: end_image работает только вместе с image.")
+            endpoint = "google/gemini-omni-flash/v1.2/text-to-video"
+        rate = _OMNI_RATE.get(resolution, 0.0819)
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${rate * duration:.2f} "
+              f"({duration} с, {resolution})")
+        result = _run_request(endpoint, args, est_seconds=duration * 12 + 90) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        return _finish(video["url"], "gemini_omni")
+
+
+# ---------------------------------------------------------------------------
+# FLUX 3 Max (Black Forest Labs) — видео: t2v, i2v, keyframes
+# ---------------------------------------------------------------------------
+
+FLUX3MAX_DURATIONS = [str(i) for i in range(5, 21)]
+FLUX3MAX_RES = ["720p", "1080p", "2K", "4K"]
+_FLUX3MAX_RATE = {"720p": 0.17, "1080p": 0.29, "2K": 0.40, "4K": 0.80}
+FLUX3MAX_ASPECTS = ["auto", "21:9", "2:1", "16:9", "4:3", "1:1", "3:4", "9:16"]
+
+
+class Flux3MaxVideo:
+    """FLUX 3 Max (Black Forest Labs) — видео 5–20 с, 720p/1080p/2K/4K, звук.
+    Режим по входам: без медиа — text-to-video; с image — image-to-video
+    (+end_image как последний кадр); с keyframes — ролик между ключевыми
+    кадрами (до 10 картинок, у каждой свой номер кадра при 24 fps).
+
+    reasoning_level: high — модель дольше думает над промптом (по умолчанию),
+    low — быстрее и дешевле по времени. Цена $0.17/0.29/0.40/0.80 за секунду
+    (720p/1080p/2K/4K).
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "duration": (FLUX3MAX_DURATIONS, {"default": "5"}),
+                "resolution": (FLUX3MAX_RES, {"default": "720p"}),
+                "aspect_ratio": (FLUX3MAX_ASPECTS, {"default": "auto"}),
+                "reasoning_level": (["high", "low"], {"default": "high"}),
+                "generate_audio": ("BOOLEAN", {"default": True}),
+            },
+            "optional": {
+                "image": ("IMAGE", {"tooltip": "первый кадр (image-to-video)"}),
+                "end_image": ("IMAGE", {"tooltip": "последний кадр; нужен image"}),
+                "keyframes": ("IMAGE", {"tooltip":
+                                        "батч ключевых кадров; позиции задаются keyframe_positions"}),
+                "keyframe_positions": ("STRING", {
+                    "default": "",
+                    "tooltip": "номера кадров при 24 fps через запятую (0, 48, 96). "
+                               "Пусто — равномерно по всему ролику"}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES
+    RETURN_NAMES = RETURN_NAMES
+    FUNCTION = "generate"
+    CATEGORY = "fal/FLUX"
+
+    def generate(self, prompt, duration="5", resolution="720p", aspect_ratio="auto",
+                 reasoning_level="high", generate_audio=True, image=None,
+                 end_image=None, keyframes=None, keyframe_positions="", seed=-1):
+        _require_deps()
+        if not prompt.strip():
+            raise RuntimeError("FLUX 3 Max: нужен prompt.")
+        secs = int(duration)
+        args = {"prompt": prompt, "duration": secs, "resolution": resolution,
+                "aspect_ratio": aspect_ratio, "reasoning_level": reasoning_level,
+                "generate_audio": bool(generate_audio)}
+        _seed_arg(args, seed)
+        if keyframes is not None:
+            urls = _upload_image_input(keyframes, 10)
+            if not urls:
+                raise RuntimeError("FLUX 3 Max: пустой батч keyframes.")
+            total = secs * 24
+            if keyframe_positions.strip():
+                try:
+                    pos = [int(float(x)) for x in
+                           keyframe_positions.replace(";", ",").split(",") if x.strip()]
+                except ValueError as e:
+                    raise RuntimeError(
+                        f"keyframe_positions: нужны числа через запятую ({e}).") from e
+            else:
+                n = len(urls)
+                pos = [round(i * (total - 1) / max(1, n - 1)) for i in range(n)] if n > 1 else [0]
+            if len(pos) != len(urls):
+                raise RuntimeError(
+                    f"FLUX 3 Max: кадров {len(urls)}, а позиций {len(pos)} — "
+                    f"числа должны совпадать.")
+            args["keyframes"] = [{"image_url": u, "frame_index": int(p)}
+                                 for u, p in zip(urls, pos)]
+            print(f"[fal flux-3-max] ключевые кадры: {len(urls)} (позиции {pos})")
+            endpoint = "blackforestlabs/flux-3-max/keyframes-to-video"
+        elif image is not None:
+            args["image_url"] = _upload_image_input(image, 1)[0]
+            if end_image is not None:
+                args["end_image_url"] = _upload_image_input(end_image, 1)[0]
+            endpoint = "blackforestlabs/flux-3-max/image-to-video"
+        else:
+            if end_image is not None:
+                raise RuntimeError("FLUX 3 Max: end_image работает только вместе с image.")
+            endpoint = "blackforestlabs/flux-3-max/text-to-video"
+        rate = _FLUX3MAX_RATE.get(resolution, 0.17)
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${rate * secs:.2f} "
+              f"({secs} с, {resolution})")
+        result = _run_request(endpoint, args, est_seconds=secs * 20 + 120) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        if result.get("seed") is not None:
+            print(f"[fal] seed: {result['seed']}")
+        return _finish(video["url"], "flux3max")
+
+
+# ---------------------------------------------------------------------------
+# Kling o3 (Kuaishou) — image-to-video, уровни standard и pro
+# ---------------------------------------------------------------------------
+
+KLING_O3_DURATIONS = [str(i) for i in range(3, 16)]
+_KLING_O3_RATE = {"standard": (0.084, 0.112), "pro": (0.112, 0.168)}
+
+
+class KlingO3Video:
+    """Kling o3 (Kuaishou) — image-to-video с первым кадром и необязательным
+    последним. 3–15 с, уровень standard (дешевле) или pro (качественнее),
+    нативное аудио опционально (удорожает).
+
+    shot_type = intelligent — модель сама решает, где поставить монтажные
+    склейки; customize — склейки по multi_prompt (JSON-массив сцен, как у
+    Kling 4.0). Цена за секунду: standard $0.084 / $0.112 со звуком,
+    pro $0.112 / $0.168.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE", {"tooltip": "первый кадр"}),
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "tier": (["standard", "pro"], {"default": "standard"}),
+                "duration": (KLING_O3_DURATIONS, {"default": "5"}),
+                "generate_audio": ("BOOLEAN", {"default": False}),
+            },
+            "optional": {
+                "end_image": ("IMAGE",),
+                "shot_type": (["customize", "intelligent"], {"default": "customize"}),
+                "multi_prompt": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                            'JSON-массив сцен: [{"prompt": "...", "duration": 5}, ...]'}),
+                "negative_prompt": ("STRING", {"multiline": True, "default": ""}),
+                "cfg_scale": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0,
+                                        "step": 0.05}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES
+    RETURN_NAMES = RETURN_NAMES
+    FUNCTION = "generate"
+    CATEGORY = "fal/Kling"
+
+    def generate(self, image, prompt, tier="standard", duration="5",
+                 generate_audio=False, end_image=None, shot_type="customize",
+                 multi_prompt="", negative_prompt="", cfg_scale=0.5):
+        _require_deps()
+        shots, shot_secs = _kling4_multi_prompt(multi_prompt)
+        args = {"image_url": _upload_image_input(image, 1)[0],
+                "duration": duration, "cfg_scale": float(cfg_scale),
+                "generate_audio": bool(generate_audio)}
+        if end_image is not None:
+            args["end_image_url"] = _upload_image_input(end_image, 1)[0]
+        if shots:
+            args["multi_prompt"] = shots
+            args["shot_type"] = shot_type
+            secs = shot_secs
+        else:
+            if prompt.strip():
+                args["prompt"] = prompt
+            elif not prompt.strip():
+                raise RuntimeError(
+                    "Kling o3: нужен prompt или multi_prompt.")
+            secs = int(duration)
+        if negative_prompt.strip():
+            args["negative_prompt"] = negative_prompt
+        endpoint = f"fal-ai/kling-video/o3/{tier}/image-to-video"
+        off, on = _KLING_O3_RATE.get(tier, (0.084, 0.112))
+        per = on if generate_audio else off
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${per * secs:.2f} "
+              f"({secs} с, {tier}, звук {'вкл' if generate_audio else 'выкл'})")
+        result = _run_request(endpoint, args, est_seconds=secs * 30 + 90) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        return _finish(video["url"], "kling_o3")
+
+
+# ---------------------------------------------------------------------------
+# PixVerse V6 Max — t2v и i2v, 360p–1080p
+# ---------------------------------------------------------------------------
+
+PIXVERSE_RES = ["720p", "1080p", "540p", "360p"]
+PIXVERSE_STYLES = ["none", "anime", "3d_animation", "clay", "comic", "cyberpunk"]
+_PIXVERSE_RATE = {"360p": (0.054, 0.081), "540p": (0.081, 0.099),
+                  "720p": (0.099, 0.135), "1080p": (0.198, 0.252)}
+
+
+class PixVerseV6Video:
+    """PixVerse V6 Max — видео 1–15 с, 360p–1080p. Без картинки —
+    text-to-video, с image — image-to-video (первый кадр).
+
+    style задаёт готовый визуальный стиль (anime, clay, comic, cyberpunk,
+    3d_animation); thinking_type управляет оптимизацией промпта (auto —
+    решает модель); multi-clip добавляет динамичные смены камеры без
+    наценки. Цена за секунду: 360p $0.054, 540p $0.081, 720p $0.099,
+    1080p $0.198 (со звуком дороже).
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "duration": ("INT", {"default": 5, "min": 1, "max": 15}),
+                "resolution": (PIXVERSE_RES, {"default": "720p"}),
+                "aspect_ratio": (["16:9", "9:16", "1:1", "4:3", "3:4", "3:2",
+                                  "2:3", "21:9"], {"default": "16:9"}),
+                "style": (PIXVERSE_STYLES, {"default": "none"}),
+            },
+            "optional": {
+                "image": ("IMAGE", {"tooltip": "первый кадр (image-to-video)"}),
+                "generate_audio_switch": ("BOOLEAN", {"default": False, "tooltip":
+                                                      "музыка, звуки и речь моделью"}),
+                "generate_multi_clip_switch": ("BOOLEAN", {"default": False}),
+                "thinking_type": (["auto", "enabled", "disabled"], {"default": "auto"}),
+                "negative_prompt": ("STRING", {"multiline": True, "default": ""}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES
+    RETURN_NAMES = RETURN_NAMES
+    FUNCTION = "generate"
+    CATEGORY = "fal/PixVerse"
+
+    def generate(self, prompt, duration=5, resolution="720p", aspect_ratio="16:9",
+                 style="none", image=None, generate_audio_switch=False,
+                 generate_multi_clip_switch=False, thinking_type="auto",
+                 negative_prompt="", seed=-1):
+        _require_deps()
+        args = {"prompt": prompt[:2048], "duration": int(duration),
+                "resolution": resolution, "thinking_type": thinking_type}
+        if style and style != "none":
+            args["style"] = style
+        if generate_audio_switch:
+            args["generate_audio_switch"] = True
+        if generate_multi_clip_switch:
+            args["generate_multi_clip_switch"] = True
+        if negative_prompt.strip():
+            args["negative_prompt"] = negative_prompt[:2048]
+        _seed_arg(args, seed)
+        if image is not None:
+            args["image_url"] = _upload_image_input(image, 1)[0]
+            endpoint = "pixverse/v6/max/image-to-video"
+        else:
+            args["aspect_ratio"] = aspect_ratio
+            endpoint = "pixverse/v6/max/text-to-video"
+        off, on = _PIXVERSE_RATE.get(resolution, (0.099, 0.135))
+        per = on if generate_audio_switch else off
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${per * duration:.2f} "
+              f"({duration} с, {resolution}, звук "
+              f"{'вкл' if generate_audio_switch else 'выкл'})")
+        result = _run_request(endpoint, args, est_seconds=duration * 15 + 90) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        return _finish(video["url"], "pixverse")
+
+
+
+# ---------------------------------------------------------------------------
+# FLUX 3.1 Video (Black Forest Labs) — t2v, i2v и reference, 5–20 с, до 4K
+# ---------------------------------------------------------------------------
+
+FLUX31V_DURATIONS = ["auto"] + [str(i) for i in range(5, 21)]
+FLUX31V_RES = ["720p", "1080p", "1440p", "2160p"]
+FLUX31V_ASPECTS = ["auto", "21:9", "2:1", "16:9", "4:3", "1:1", "3:4", "9:16", "9:21"]
+# $ за секунду: tier -> режим -> разрешение
+_FLUX31V_RATE = {
+    "standard": {"plain": {"720p": 0.12, "1080p": 0.22, "1440p": 0.28, "2160p": 0.41},
+                 "reference": {"720p": 0.13, "1080p": 0.23, "1440p": 0.30, "2160p": 0.44}},
+    "fast": {"plain": {"720p": 0.10, "1080p": 0.20, "1440p": 0.26, "2160p": 0.39},
+             "reference": {"720p": 0.11, "1080p": 0.21, "1440p": 0.28, "2160p": 0.42}},
+}
+
+
+class Flux31Video:
+    """FLUX 3.1 Video (Black Forest Labs) через fal — видео 5–20 с (или auto),
+    720p/1080p/1440p/4K. Режим выбирается по входам:
+
+    • без медиа — text-to-video;
+    • image — image-to-video (кадр-открывашка);
+    • референсы — reference-to-video: до 8 медиа суммарно (картинки, видео,
+      аудио; у видео берутся первые 20 с, у аудио — первые 20 из 60).
+      В промпте ссылки: image 1, video 1, audio 1.
+
+    tier = fast — быстрый уровень, примерно на 2 цента за секунду дешевле.
+    safety_tolerance: 0 — строже всего, 4 — мягче. duration = auto — модель
+    сама выберет длину по промпту и референсам.
+
+    Цена за секунду (standard): $0.12/0.22/0.28/0.41 для t2v и i2v,
+    $0.13/0.23/0.30/0.44 для reference; fast: $0.10–0.42.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "tier": (["standard", "fast"], {"default": "standard", "tooltip":
+                                                "fast дешевле и быстрее"}),
+                "resolution": (FLUX31V_RES, {"default": "720p"}),
+                "aspect_ratio": (FLUX31V_ASPECTS, {"default": "auto"}),
+                "duration": (FLUX31V_DURATIONS, {"default": "auto", "tooltip":
+                                                 "auto — модель выберет сама"}),
+            },
+            "optional": {
+                "image": ("IMAGE", {"tooltip": "кадр-открывашка (image-to-video)"}),
+                "images_batch": ("IMAGE", {"tooltip":
+                                           "батч референсов (reference): каждый кадр — отдельный референс"}),
+                "reference_1": ("IMAGE",), "reference_2": ("IMAGE",),
+                "reference_3": ("IMAGE",), "reference_4": ("IMAGE",),
+                "reference_urls": ("STRING", {"multiline": True, "default": ""}),
+                "reference_video_1": ("VIDEO", {"tooltip":
+                                                "видео-референс: с motion и стилем; первые 20 с"}),
+                "reference_video_urls": ("STRING", {"multiline": True, "default": ""}),
+                "reference_audio_1": ("AUDIO", {"tooltip":
+                                                "аудио-референс, первые 20 с"}),
+                "reference_audio_urls": ("STRING", {"multiline": True, "default": ""}),
+                "safety_tolerance": ("INT", {"default": 2, "min": 0, "max": 4}),
+            },
+        }
+
+    RETURN_TYPES = RETURN_TYPES
+    RETURN_NAMES = RETURN_NAMES
+    FUNCTION = "generate"
+    CATEGORY = "fal/FLUX"
+
+    def generate(self, prompt, tier="standard", resolution="720p",
+                 aspect_ratio="auto", duration="auto", image=None,
+                 images_batch=None, reference_1=None, reference_2=None,
+                 reference_3=None, reference_4=None, reference_urls="",
+                 reference_video_1=None, reference_video_urls="",
+                 reference_audio_1=None, reference_audio_urls="",
+                 safety_tolerance=2):
+        _require_deps()
+        if not prompt.strip():
+            raise RuntimeError("FLUX 3.1 Video: нужен prompt.")
+        if images_batch is not None and len(images_batch) > 8:
+            print(f"[fal flux-3.1-video] ВНИМАНИЕ: кадров в батче "
+                  f"{len(images_batch)}, лимит референсов 8 — лишние НЕ отправлены")
+        img_refs = (_upload_image_input(images_batch, 8)
+                    if images_batch is not None else [])
+        for r in (reference_1, reference_2, reference_3, reference_4):
+            if r is not None and len(img_refs) < 8:
+                img_refs += _upload_image_input(r, 8 - len(img_refs))
+        img_refs += _resolve_media_list(reference_urls, 8 - len(img_refs))
+
+        vid_refs = []
+        if reference_video_1 is not None:
+            vurl, _, _, _, _ = _upload_video_input_ex(
+                reference_video_1, label="видео-референс", min_duration=0.0)
+            vid_refs.append(vurl)
+        vid_refs += _resolve_media_list(reference_video_urls, 8 - len(vid_refs))
+
+        aud_refs = []
+        if reference_audio_1 is not None:
+            aud_refs.append(_upload_audio_input(reference_audio_1))
+        aud_refs += _resolve_media_list(reference_audio_urls, 8 - len(aud_refs))
+
+        total_refs = len(img_refs) + len(vid_refs) + len(aud_refs)
+        if total_refs > 8:
+            raise RuntimeError(
+                f"FLUX 3.1 Video: референсов {total_refs} — суммарно по картинкам, "
+                f"видео и аудио допустимо максимум 8.")
+
+        args = {"prompt": prompt, "resolution": resolution,
+                "aspect_ratio": aspect_ratio,
+                "safety_tolerance": int(safety_tolerance)}
+        if duration != "auto":
+            args["duration"] = int(duration)
+
+        if total_refs:
+            if img_refs:
+                args["image_urls"] = img_refs
+            if vid_refs:
+                args["video_urls"] = vid_refs
+            if aud_refs:
+                args["audio_urls"] = aud_refs
+            endpoint = (f"blackforestlabs/flux-3.1/"
+                        f"{'fast/' if tier == 'fast' else ''}reference-to-video")
+            mode = "reference"
+            print(f"[fal flux-3.1-video] референсы: {len(img_refs)} картинок / "
+                  f"{len(vid_refs)} видео / {len(aud_refs)} аудио")
+        elif image is not None:
+            args["image_url"] = _upload_image_input(image, 1)[0]
+            endpoint = (f"blackforestlabs/flux-3.1/"
+                        f"{'fast/' if tier == 'fast' else ''}image-to-video")
+            mode = "plain"
+        else:
+            endpoint = (f"blackforestlabs/flux-3.1/"
+                        f"{'fast/' if tier == 'fast' else ''}text-to-video")
+            mode = "plain"
+
+        secs = int(duration) if duration != "auto" else 8
+        rate = _FLUX31V_RATE.get(tier, _FLUX31V_RATE["standard"])[mode].get(
+            resolution, 0.12)
+        tail = " (auto: оценка по 8 с)" if duration == "auto" else ""
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${rate * secs:.2f} "
+              f"({secs} с, {resolution}, {tier}{tail})")
+        result = _run_request(endpoint, args, est_seconds=secs * 15 + 90) or {}
+        video = result.get("video") or {}
+        if not video.get("url"):
+            raise RuntimeError(f"fal не вернул видео: {result}")
+        if result.get("seed") is not None:
+            print(f"[fal] seed: {result['seed']}")
+        return _finish(video["url"], "flux31_video")
+
+
 NODE_CLASS_MAPPINGS = {
+    "Flux31Video_fal": Flux31Video,
+    "Veo31Video_fal": Veo31Video,
+    "GeminiOmniVideo_fal": GeminiOmniVideo,
+    "Flux3MaxVideo_fal": Flux3MaxVideo,
+    "KlingO3Video_fal": KlingO3Video,
+    "PixVerseV6Video_fal": PixVerseV6Video,
     "HappyWanVideo_fal": HappyWanVideo,
     "NanoBanana3_fal": NanoBanana3,
     "Flux3KleinGenerate_fal": Flux3KleinGenerate,
@@ -8376,6 +9047,12 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "Flux31Video_fal": "FLUX 3.1 Video (fal)",
+    "Veo31Video_fal": "Veo 3.1 Video (fal)",
+    "GeminiOmniVideo_fal": "Gemini Omni Flash 1.2 Video (fal)",
+    "Flux3MaxVideo_fal": "FLUX 3 Max Video (fal)",
+    "KlingO3Video_fal": "Kling o3 Image-to-Video (fal)",
+    "PixVerseV6Video_fal": "PixVerse V6 Max (fal)",
     "HappyWanVideo_fal": "Happy Wan Video (fal)",
     "NanoBanana3_fal": "Nano Banana 3 (fal)",
     "Flux3KleinGenerate_fal": "FLUX.3 Klein (fal)",

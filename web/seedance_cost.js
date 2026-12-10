@@ -446,6 +446,49 @@ const CALCS = {
     if (v.enable_prompt_expansion) c += 0.0025;
     return `≈ ${fmt(c)}`;
   },
+  // Happy Wan: $/с по разрешению; у edit/extend вход считается ×0.6
+  HappyWanVideo_fal: (v) => {
+    const table = v.tier === "prime"
+      ? { "480p": 0.068, "720p": 0.14, "1080p": 0.28 }
+      : { "480p": 0.05, "720p": 0.10, "1080p": 0.20 };
+    const per = table[v.resolution] ?? 0.10;
+    const secs = v.duration > 0 ? v.duration : 5;
+    const inputTail = (v.task === "edit" || v.task === "extend") ? "+" : "";
+    return `≈ ${fmt(per * secs)}${inputTail}`;
+  },
+  Veo31Video_fal: (v) => {
+    const table = v.resolution === "4k" ? [0.40, 0.60] : [0.20, 0.40];
+    const per = v.generate_audio ? table[1] : table[0];
+    return `≈ ${fmt(per * parseInt(String(v.duration || "8s"), 10))}`;
+  },
+  GeminiOmniVideo_fal: (v) => {
+    const rate = { "360p": 0.0273, "720p": 0.0819, "1080p": 0.1229, "4k": 0.2457 }[v.resolution] ?? 0.0819;
+    return `≈ ${fmt(rate * (v.duration || 8))}`;
+  },
+  Flux3MaxVideo_fal: (v) => {
+    const rate = { "720p": 0.17, "1080p": 0.29, "2K": 0.40, "4K": 0.80 }[v.resolution] ?? 0.17;
+    return `≈ ${fmt(rate * parseInt(v.duration || "5", 10))}`;
+  },
+  KlingO3Video_fal: (v) => {
+    const table = v.tier === "pro" ? [0.112, 0.168] : [0.084, 0.112];
+    const per = v.generate_audio ? table[1] : table[0];
+    return `≈ ${fmt(per * parseInt(v.duration || "5", 10))}`;
+  },
+  PixVerseV6Video_fal: (v) => {
+    const table = { "360p": [0.054, 0.081], "540p": [0.081, 0.099],
+                    "720p": [0.099, 0.135], "1080p": [0.198, 0.252] }[v.resolution] ?? [0.099, 0.135];
+    const per = v.generate_audio_switch ? table[1] : table[0];
+    return `≈ ${fmt(per * (v.duration || 5))}`;
+  },
+  // FLUX 3.1 Video: $/с по разрешению и режиму; без референсов дешевле
+  Flux31Video_fal: (v) => {
+    const table = v.tier === "fast"
+      ? { "720p": [0.10, 0.11], "1080p": [0.20, 0.21], "1440p": [0.26, 0.28], "2160p": [0.39, 0.42] }
+      : { "720p": [0.12, 0.13], "1080p": [0.22, 0.23], "1440p": [0.28, 0.30], "2160p": [0.41, 0.44] };
+    const pair = table[v.resolution] ?? table["720p"];
+    const secs = v.duration === "auto" ? 8 : parseInt(v.duration, 10);
+    return `≈ ${fmt(pair[0] * secs)}${v.duration === "auto" ? "+" : ""}`;
+  },
 };
 
 // Стартовый размер нод с длинным промптом: многострочные виджеты в ComfyUI
