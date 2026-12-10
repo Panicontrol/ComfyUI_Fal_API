@@ -8974,7 +8974,479 @@ class Flux31Video:
         return _finish(video["url"], "flux31_video")
 
 
+
+# ---------------------------------------------------------------------------
+# Nano Banana 3 — утилиты: апскейл, сегментация, слои, восприятие
+# ---------------------------------------------------------------------------
+
+NB3_RES_UTIL = ["2K", "4K", "8K"]
+_NB3_EST = {"1K": 0.0395, "2K": 0.0593, "4K": 0.1334, "8K": 0.4002}
+
+
+class NanoBanana3Upsample:
+    """Nano Banana 3 Upsample — увеличение 1–14 картинок сразу до 2K / 4K / 8K
+    с сохранением композиции и пропорций. Один запрос на батч: кадры идут
+    референсами к одной генерации. 8K требует крупного источника.
+
+    Цена токенная, ориентир fal: ≈$0.059 (2K), $0.133 (4K), $0.400 (8K) за
+    картинку. Реальные токены печатаются в консоль.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images_batch": ("IMAGE", {"tooltip": "1–14 кадров: каждый станет отдельным апскейлом"}),
+                "resolution": (NB3_RES_UTIL, {"default": "2K"}),
+            },
+            "optional": {
+                "output_format": (["png", "jpeg", "webp"], {"default": "png"}),
+                "safety_tolerance": (["4", "1", "2", "3", "5", "6"], {"default": "4"}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "image_urls")
+    FUNCTION = "run"
+    CATEGORY = "fal/Nano Banana"
+
+    def run(self, images_batch, resolution="2K", output_format="png",
+            safety_tolerance="4"):
+        _require_deps()
+        urls = _upload_image_input(images_batch, 14)
+        if not urls:
+            raise RuntimeError("Nano Banana 3 Upsample: пустой IMAGE-вход.")
+        args = {"image_urls": urls, "resolution": resolution,
+                "output_format": output_format, "safety_tolerance": safety_tolerance}
+        est = _NB3_EST.get(resolution, 0.0593) * len(urls)
+        print(f"[fal google/nano-banana-3/upsample] {len(urls)} картинок, "
+              f"{resolution}, ориентировочно ~${est:.3f}")
+        result = _run_request("google/nano-banana-3/upsample", args,
+                              est_seconds=40 * len(urls)) or {}
+        out = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not out:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        return _download_images_as_tensor(out), "\n".join(out)
+
+
+class NanoBanana3Segment:
+    """Nano Banana 3 Segment — вырезание объектов на прозрачный RGBA. Объекты
+    задаются списком (по строке на объект) или свободным промптом; marked_image
+    — копия исходника с пометками (рамки, круги), помогает модели.
+
+    placement = original сохраняет координаты холста (для композитинга),
+    centered — объект по центру. Выходы: images и alpha (1 = прозрачно).
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "resolution": (NB3_RES_UTIL, {"default": "2K"}),
+                "thinking_level": (["medium", "high", "minimal"], {"default": "medium"}),
+            },
+            "optional": {
+                "objects": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                       "что вырезать: по объекту на строку (например «cat», «red cup»)"}),
+                "prompt": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                      "свободная инструкция, если objects пуст"}),
+                "marked_image": ("IMAGE", {"tooltip":
+                                           "исходник с пометками (рамки/круги) — помогает выделить объект"}),
+                "placement": (["original", "centered"], {"default": "original"}),
+                "safety_tolerance": (["4", "1", "2", "3", "5", "6"], {"default": "4"}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK", "STRING", "STRING")
+    RETURN_NAMES = ("images", "alpha", "image_urls", "description")
+    FUNCTION = "run"
+    CATEGORY = "fal/Nano Banana"
+
+    def run(self, image, resolution="2K", thinking_level="medium", objects="",
+            prompt="", marked_image=None, placement="original",
+            safety_tolerance="4"):
+        _require_deps()
+        objs = [o.strip() for o in (objects or "").splitlines() if o.strip()]
+        if not objs and not prompt.strip():
+            raise RuntimeError(
+                "Nano Banana 3 Segment: укажи objects (по объекту на строку) или prompt.")
+        args = {"image_url": _upload_image_input(image, 1)[0],
+                "resolution": resolution, "thinking_level": thinking_level,
+                "placement": placement, "safety_tolerance": safety_tolerance}
+        if objs:
+            args["objects"] = objs
+        if prompt.strip():
+            args["prompt"] = prompt
+        if marked_image is not None:
+            args["marked_image_url"] = _upload_image_input(marked_image, 1)[0]
+        print(f"[fal google/nano-banana-3/segment] объектов: {len(objs) or 'промпт'}, "
+              f"{resolution}, ориентировочно ~${_NB3_EST.get(resolution, 0.0593):.3f}")
+        result = _run_request("google/nano-banana-3/segment", args, est_seconds=60) or {}
+        urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        images, alpha = _download_images_rgba(urls)
+        return images, alpha, "\n".join(urls), result.get("description") or ""
+
+
+class NanoBanana3Layers:
+    """Nano Banana 3 — слои двумя способами:
+
+    • decompose — раскладывает картинку на 3–6 полноразмерных PNG-слоёв
+      (0 — дорисованный фон, далее прозрачные объекты); можно описать слои
+      списком, по строке на слой;
+    • svg — генерирует редактируемый многослойный SVG по промпту (до 14
+      картинок-референсов); выходы — превью (IMAGE) и сам SVG-текст (STRING).
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "mode": (["decompose", "svg"], {"default": "decompose"}),
+                "prompt": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                      "decompose — что отделить; svg — что нарисовать"}),
+                "resolution": (NB3_RES_UTIL, {"default": "2K"}),
+                "thinking_level": (["high", "medium", "minimal"], {"default": "high"}),
+            },
+            "optional": {
+                "image": ("IMAGE", {"tooltip": "источник для decompose"}),
+                "num_layers": ("INT", {"default": 4, "min": 3, "max": 6}),
+                "layer_descriptions": ("STRING", {"multiline": True, "default": "",
+                                                  "tooltip": "описания слоёв, по строке; пусто — авто"}),
+                "reference_images": ("IMAGE", {"tooltip":
+                                               "батч референсов для svg (до 14)"}),
+                "system_prompt": ("STRING", {"multiline": True, "default": ""}),
+                "aspect_ratio": (NB3_ASPECTS, {"default": "auto"}),
+                "safety_tolerance": (["4", "1", "2", "3", "5", "6"], {"default": "4"}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING", "STRING")
+    RETURN_NAMES = ("images", "image_urls", "svg", "description")
+    FUNCTION = "run"
+    CATEGORY = "fal/Nano Banana"
+
+    def run(self, mode="decompose", prompt="", resolution="2K",
+            thinking_level="high", image=None, num_layers=4,
+            layer_descriptions="", reference_images=None, system_prompt="",
+            aspect_ratio="auto", safety_tolerance="4", seed=-1):
+        _require_deps()
+        est = _NB3_EST.get(resolution, 0.0593)
+        print(f"[fal google/nano-banana-3/{'layer-decomposition' if mode == 'decompose' else 'svg-layering'}]"
+              f" {resolution}, ориентировочно ~${est:.3f}")
+        if mode == "decompose":
+            if image is None:
+                raise RuntimeError("Nano Banana 3 Layers: для decompose нужен image.")
+            args = {"image_url": _upload_image_input(image, 1)[0],
+                    "num_layers": int(num_layers), "resolution": resolution,
+                    "thinking_level": thinking_level,
+                    "safety_tolerance": safety_tolerance}
+            if prompt.strip():
+                args["prompt"] = prompt
+            descs = [d.strip() for d in (layer_descriptions or "").splitlines() if d.strip()]
+            if descs:
+                if not (3 <= len(descs) <= 6):
+                    raise RuntimeError(
+                        f"Нужно от 3 до 6 описаний слоёв, а их {len(descs)}.")
+                args["layers"] = descs
+            _seed_arg(args, seed)
+            result = _run_request("google/nano-banana-3/layer-decomposition", args,
+                                  est_seconds=90) or {}
+            urls = [i["url"] for i in result.get("layers", []) if i.get("url")]
+            if not urls:
+                raise RuntimeError(f"fal не вернул слои: {result}")
+            print(f"[fal] слоёв: {len(urls)}")
+            return (_download_images_as_tensor(urls), "\n".join(urls), "",
+                    result.get("description") or "")
+
+        if not prompt.strip():
+            raise RuntimeError("Nano Banana 3 Layers: для svg нужен prompt.")
+        args = {"prompt": prompt, "resolution": resolution,
+                "thinking_level": thinking_level, "aspect_ratio": aspect_ratio,
+                "safety_tolerance": safety_tolerance}
+        if reference_images is not None:
+            refs = _upload_image_input(reference_images, 14)
+            if refs:
+                args["image_urls"] = refs
+                print(f"[fal] референсов для svg: {len(refs)}")
+        if system_prompt.strip():
+            args["system_prompt"] = system_prompt
+        _seed_arg(args, seed)
+        result = _run_request("google/nano-banana-3/svg-layering", args,
+                              est_seconds=90) or {}
+        prev = (result.get("preview_image") or {}).get("url")
+        svg_url = (result.get("svg") or {}).get("url")
+        svg_text = ""
+        if svg_url:
+            try:
+                svg_text = _download_bytes(svg_url).decode("utf-8", "ignore")
+            except Exception as e:
+                print(f"[fal svg-layering] SVG не скачался ({type(e).__name__}): {svg_url}")
+                svg_text = svg_url
+        if not prev:
+            raise RuntimeError(f"fal не вернул превью: {result}")
+        return (_download_images_as_tensor([prev]), prev, svg_text,
+                result.get("description") or "")
+
+
+class NanoBanana3Perception:
+    """Nano Banana 3 Dense Perception — плотное восприятие кадра пиксель-в-
+    пиксель: карта сегментации (плоские цветные маски), метрическая глубина
+    или нормали поверхности. target уточняет объект для instance_segmentation
+    (например «car», «corn kernel»).
+
+    thinking_level = high рекомендован для сложных сцен; выход — PNG-карта.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "task": (["instance_segmentation", "metric_depth", "surface_normals"],
+                         {"default": "instance_segmentation"}),
+                "resolution": (["2K", "1K", "4K", "8K"], {"default": "2K"}),
+                "thinking_level": (["high", "medium", "minimal"], {"default": "high"}),
+            },
+            "optional": {
+                "target": ("STRING", {"default": "", "tooltip":
+                                      "класс объекта для instance_segmentation"}),
+                "prompt": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                      "уточнение трактовки (например «стекло считать непрозрачным»)"}),
+                "aspect_ratio": (NB3_ASPECTS, {"default": "auto"}),
+                "safety_tolerance": (["4", "1", "2", "3", "5", "6"], {"default": "4"}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
+    RETURN_NAMES = ("image", "image_url", "description")
+    FUNCTION = "run"
+    CATEGORY = "fal/Nano Banana"
+
+    def run(self, image, task="instance_segmentation", resolution="2K",
+            thinking_level="high", target="", prompt="", aspect_ratio="auto",
+            safety_tolerance="4", seed=-1):
+        _require_deps()
+        args = {"image_url": _upload_image_input(image, 1)[0], "task": task,
+                "resolution": resolution, "thinking_level": thinking_level,
+                "aspect_ratio": aspect_ratio, "safety_tolerance": safety_tolerance}
+        if target.strip():
+            args["target"] = target.strip()
+        if prompt.strip():
+            args["prompt"] = prompt
+        _seed_arg(args, seed)
+        print(f"[fal google/nano-banana-3/dense-perception] {task}, {resolution}, "
+              f"ориентировочно ~${_NB3_EST.get(resolution, 0.0593):.3f}")
+        result = _run_request("google/nano-banana-3/dense-perception", args,
+                              est_seconds=90) or {}
+        url = (result.get("image") or {}).get("url")
+        if not url:
+            raise RuntimeError(f"fal не вернул карту: {result}")
+        return _download_single_image(url), url, result.get("description") or ""
+
+
+# ---------------------------------------------------------------------------
+# Seedream 5.5 Layerize (ByteDance) — разложение на слои
+# ---------------------------------------------------------------------------
+
+class SeedreamV55Layerize:
+    """Seedream 5.5 Layerize — раскладывает картинку на базовый слой и до 99
+    отдельных редактируемых слоёв (PNG). prompt направляет, что отделять;
+    enable_text_recognition добавляет OCR-текст форматированных слоёв (выход
+    text_recognition).
+
+    Оплата за каждый возвращённый кадр ($0.03 при 1K/1.5K, $0.0405 при 2K)
+    плюс $0.012 за входной кадр. max_images ограничивает число слоёв.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "image_size": (["auto", "auto_1K", "auto_1.5K", "auto_2K"],
+                               {"default": "auto"}),
+                "max_images": ("INT", {"default": 30, "min": 2, "max": 100}),
+            },
+            "optional": {
+                "prompt": ("STRING", {"multiline": True, "default": "", "tooltip":
+                                      "что отделить; пусто — модель решает сама"}),
+                "output_format": (["png", "jpeg"], {"default": "png", "tooltip":
+                                                    "база; слои всегда PNG"}),
+                "enable_text_recognition": ("BOOLEAN", {"default": False}),
+                "watermark": ("BOOLEAN", {"default": False}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "image_urls")
+    FUNCTION = "run"
+    CATEGORY = "fal/Seedream"
+
+    def run(self, image, image_size="auto", max_images=30, prompt="",
+            output_format="png", enable_text_recognition=False, watermark=False):
+        _require_deps()
+        args = {"image_url": _upload_image_input(image, 1)[0],
+                "image_size": image_size, "max_images": int(max_images),
+                "output_format": output_format,
+                "enable_text_recognition": bool(enable_text_recognition)}
+        if prompt.strip():
+            args["prompt"] = prompt
+        if watermark:
+            args["watermark"] = True
+        big = image_size == "auto_2K"
+        per = 0.0405 if big else 0.03
+        est = per * min(int(max_images), 6) + 0.012
+        print(f"[fal bytedance/seedream/v5.5/layerize] до {max_images} слоёв, "
+              f"{image_size}, ориентировочно ~${est:.3f} (плата за каждый слой)")
+        result = _run_request("bytedance/seedream/v5.5/layerize", args,
+                              est_seconds=120) or {}
+        urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not urls:
+            urls = [(l.get("image") or {}).get("url") or l.get("url")
+                    for l in result.get("layers", [])]
+            urls = [u for u in urls if u]
+        if not urls:
+            raise RuntimeError(f"fal не вернул слои: {result}")
+        print(f"[fal] получено слоёв: {len(urls)} (≈${per * len(urls) + 0.012:.3f})")
+        return _download_images_as_tensor(urls), "\n".join(urls)
+
+
+# ---------------------------------------------------------------------------
+# Ideogram 4.5 — t2i и edit
+# ---------------------------------------------------------------------------
+
+_IDEO45_PRICE = {"very_low": (None, 0.008), "low": (0.03, 0.03),
+                 "medium": (0.06, 0.06), "high": (0.10, 0.22)}
+
+
+class Ideogram45:
+    """Ideogram 4.5 через fal — генерация и правка. Качество: low $0.03,
+    medium $0.06, high $0.10 за картинку (в edit very_low — $0.008, high —
+    $0.22). Размер на цену не влияет.
+
+    Без картинки — text-to-image (quality низкое/среднее/высокое), с image —
+    edit: источник + до 4 референсов (с маской — до 3), маска чёрным
+    отмечает правку (нода инвертирует маску ComfyUI сама). magic_prompt —
+    Ideogram-режим дораскрытия промпта (auto/on/off), перекрывает
+    enable_prompt_expansion. Прозрачный фон — png.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "quality": (["medium", "high", "low"], {"default": "medium"}),
+                "num_images": ("INT", {"default": 1, "min": 1, "max": 8}),
+                "image_size": (["auto", "square_hd", "square", "portrait_4_3",
+                                "portrait_16_9", "landscape_4_3", "landscape_16_9"],
+                               {"default": "square_hd"}),
+            },
+            "optional": {
+                "image": ("IMAGE", {"tooltip": "источник для edit"}),
+                "mask": ("MASK", {"tooltip": "белое = зона правки (инвертируется под fal)"}),
+                "reference_1": ("IMAGE",), "reference_2": ("IMAGE",),
+                "reference_3": ("IMAGE",), "reference_4": ("IMAGE",),
+                "reference_urls": ("STRING", {"multiline": True, "default": ""}),
+                "edit_precision": (["regular", "high"], {"default": "regular"}),
+                "context_window": (["none", "auto"], {"default": "none"}),
+                "background": (["auto", "transparent", "opaque"], {"default": "auto"}),
+                "magic_prompt": (["auto", "on", "off"], {"default": "auto", "tooltip":
+                                                         "перекрывает enable_prompt_expansion"}),
+                "enable_password": ("BOOLEAN", {"default": False}),
+                "seed": ("INT", {"default": -1, "min": -1, "max": 2147483647}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK", "STRING")
+    RETURN_NAMES = ("images", "alpha", "image_urls")
+    FUNCTION = "generate"
+    CATEGORY = "fal/Ideogram"
+
+    def generate(self, prompt, quality="medium", num_images=1,
+                 image_size="square_hd", image=None, mask=None, reference_1=None,
+                 reference_2=None, reference_3=None, reference_4=None,
+                 reference_urls="", edit_precision="regular", context_window="none",
+                 background="auto", magic_prompt="auto", enable_password=False,
+                 seed=-1):
+        _require_deps()
+        est_key = quality
+        if image is not None and quality == "very_low":
+            est_key = "very_low"
+        args = {"prompt": prompt, "quality": quality, "num_images": num_images}
+        if magic_prompt != "auto":
+            args["magic_prompt"] = magic_prompt
+        _seed_arg(args, seed)
+        if image is None:
+            if mask is not None or any(r is not None for r in
+                                       (reference_1, reference_2, reference_3,
+                                        reference_4)) or reference_urls.strip():
+                raise RuntimeError(
+                    "Ideogram 4.5: маска/референсы только с источником — подключи image.")
+            if quality == "very_low":
+                raise RuntimeError(
+                    "Ideogram 4.5: very_low есть только у edit.")
+            args["image_size"] = image_size
+            if background != "auto":
+                args["background"] = background
+            endpoint = "ideogram/v4.5"
+            editing = False
+        else:
+            refs = []
+            for r in (reference_1, reference_2, reference_3, reference_4):
+                if r is not None and len(refs) < 4:
+                    refs += _upload_image_input(r, 4 - len(refs))
+            refs += _resolve_media_list(reference_urls, 4 - len(refs))
+            max_refs = 3 if mask is not None else 4
+            if len(refs) > max_refs:
+                raise RuntimeError(
+                    f"Ideogram 4.5 edit: референсов {len(refs)} — максимум {max_refs}"
+                    + (" с маской" if mask is not None else "") + ".")
+            args["image_url"] = _upload_image_input(image, 1)[0]
+            if refs:
+                args["reference_image_urls"] = refs
+            if mask is not None:
+                args["mask_url"] = _ideogram46_mask_url(mask)
+            if edit_precision == "high":
+                args["edit_precision"] = "high"
+                if context_window != "none":
+                    args["context_window"] = context_window
+            if mask is None and edit_precision == "regular":
+                if image_size != "auto":
+                    args["image_size"] = image_size
+                if background != "auto":
+                    args["background"] = background
+            endpoint = "ideogram/v4.5/edit"
+            editing = True
+        if enable_password:
+            print("[fal ideogram-4.5] enable_password не документирован в схеме — "
+                  "поле не отправляю")
+        t2i_per, edit_per = _IDEO45_PRICE.get(est_key, (0.06, 0.06))
+        per = edit_per if editing else (t2i_per or 0.06)
+        print(f"[fal {endpoint}] ориентировочная стоимость: ~${per * num_images:.3f} "
+              f"({num_images} шт, {quality})")
+        result = _run_request(endpoint, args, est_seconds=20 * num_images) or {}
+        urls = [i["url"] for i in result.get("images", []) if i.get("url")]
+        if not urls:
+            raise RuntimeError(f"fal не вернул изображения: {result}")
+        if result.get("seed") is not None:
+            print(f"[fal] seed: {result['seed']}")
+        images, alpha = _download_images_rgba(urls)
+        return images, alpha, "\n".join(urls)
+
+
 NODE_CLASS_MAPPINGS = {
+    "NanoBanana3Upsample_fal": NanoBanana3Upsample,
+    "NanoBanana3Segment_fal": NanoBanana3Segment,
+    "NanoBanana3Layers_fal": NanoBanana3Layers,
+    "NanoBanana3Perception_fal": NanoBanana3Perception,
+    "SeedreamV55Layerize_fal": SeedreamV55Layerize,
+    "Ideogram45_fal": Ideogram45,
     "Flux31Video_fal": Flux31Video,
     "Veo31Video_fal": Veo31Video,
     "GeminiOmniVideo_fal": GeminiOmniVideo,
@@ -9047,6 +9519,12 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "NanoBanana3Upsample_fal": "Nano Banana 3 Upsample (fal)",
+    "NanoBanana3Segment_fal": "Nano Banana 3 Segment (fal)",
+    "NanoBanana3Layers_fal": "Nano Banana 3 Layers / SVG (fal)",
+    "NanoBanana3Perception_fal": "Nano Banana 3 Dense Perception (fal)",
+    "SeedreamV55Layerize_fal": "Seedream 5.5 Layerize (fal)",
+    "Ideogram45_fal": "Ideogram 4.5 (fal)",
     "Flux31Video_fal": "FLUX 3.1 Video (fal)",
     "Veo31Video_fal": "Veo 3.1 Video (fal)",
     "GeminiOmniVideo_fal": "Gemini Omni Flash 1.2 Video (fal)",

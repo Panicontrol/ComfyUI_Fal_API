@@ -489,6 +489,31 @@ const CALCS = {
     const secs = v.duration === "auto" ? 8 : parseInt(v.duration, 10);
     return `≈ ${fmt(pair[0] * secs)}${v.duration === "auto" ? "+" : ""}`;
   },
+  NanoBanana3Upsample_fal: (v) => {
+    const per = { "2K": 0.0593, "4K": 0.1334, "8K": 0.4002 }[v.resolution] ?? 0.0593;
+    return `≈ ${fmt(per)}+ × кадров`;
+  },
+  NanoBanana3Segment_fal: (v) => {
+    const per = { "1K": 0.0395, "2K": 0.0593, "4K": 0.1334, "8K": 0.4002 }[v.resolution] ?? 0.0593;
+    return `≈ ${fmt(per)}+`;
+  },
+  NanoBanana3Layers_fal: (v) => {
+    const per = { "1K": 0.0395, "2K": 0.0593, "4K": 0.1334, "8K": 0.4002 }[v.resolution] ?? 0.0593;
+    return `≈ ${fmt(per)}${v.mode === "svg" ? "" : " × слоёв"}`;
+  },
+  NanoBanana3Perception_fal: (v) => {
+    const per = { "1K": 0.0395, "2K": 0.0593, "4K": 0.1334, "8K": 0.4002 }[v.resolution] ?? 0.0593;
+    return `≈ ${fmt(per)}+`;
+  },
+  SeedreamV55Layerize_fal: (v) => {
+    const per = v.image_size === "auto_2K" ? 0.0405 : 0.03;
+    return `≈ ${fmt(per)}/слой + $0.012`;
+  },
+  Ideogram45_fal: (v) => {
+    const q = v.quality || "medium";
+    const per = { low: 0.03, medium: 0.06, high: 0.10 }[q] ?? 0.06;
+    return `≈ ${fmt(per * (v.num_images || 1))}`;
+  },
 };
 
 // Стартовый размер нод с длинным промптом: многострочные виджеты в ComfyUI
